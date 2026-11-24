@@ -65,6 +65,8 @@ int File::Context::read(bytes::span buffer) {
 			).arg(amount));
 		return AVERROR_EXTERNAL;
 	} else if (!amount) {
+		LOG(("Streaming Debug: Read EOF at offset %1 of size %2"
+			).arg(_offset).arg(_size));
 		return AVERROR_EOF;
 	}
 
@@ -89,6 +91,8 @@ int File::Context::read(bytes::span buffer) {
 		if (_interrupted) {
 			return AVERROR_EXTERNAL;
 		} else if (const auto error = _reader->streamingError()) {
+			LOG(("Streaming Debug: fill failed at offset %1 of size %2"
+				" (error %3)").arg(_offset).arg(_size).arg(int(*error)));
 			fail(*error);
 			return AVERROR_EXTERNAL;
 		}
