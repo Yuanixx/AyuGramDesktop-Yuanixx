@@ -47,6 +47,7 @@ PlaybackControls::PlaybackControls(
 	: nullptr)
 , _fullScreenToggle(this, st::mediaviewFullScreenButton)
 , _pictureInPicture(this, st::mediaviewPipButton)
+, _abLoopButton(this, rpl::single(QString("AB")), st::mediaviewABLoopButton)
 , _playedAlready(this, st::mediaviewPlayProgressLabel)
 , _toPlayLeft(this, st::mediaviewPlayProgressLabel)
 , _speedController(_speedToggle
@@ -120,6 +121,9 @@ PlaybackControls::PlaybackControls(
 		} else {
 			_delegate->playbackControlsToFullScreen();
 		}
+	});
+	_abLoopButton->addClickHandler([=] {
+		_delegate->playbackControlsABLoopClicked();
 	});
 
 	_playbackProgress->setValueChangedCallback([=](
@@ -244,6 +248,36 @@ void PlaybackControls::updateSpeedToggleQuality() {
 void PlaybackControls::updatePlaybackSpeed(float64 speed) {
 	DEBUG_LOG(("Media playback speed: update to %1.").arg(speed));
 	_delegate->playbackControlsSpeedChanged(speed);
+	resizeEvent(nullptr);
+}
+
+void PlaybackControls::setABLoopState(
+		crl::time start,
+		crl::time end,
+		bool enabled) {
+	if (_abLoopStart == start && _abLoopEnd == end && _abLoopEnabled == enabled) {
+		return;
+	}
+	_abLoopStart = start;
+	_abLoopEnd = end;
+	_abLoopEnabled = enabled;
+	updateABLoopButton();
+}
+
+void PlaybackControls::updateABLoopButton() {
+	if (!_abLoopButton) {
+		return;
+	}
+	if (_abLoopEnabled) {
+		_abLoopButton->setText(rpl::single(QString("A-B")));
+		_abLoopButton->setTextFgOverride(st::mediaviewTextLinkFg->c);
+	} else if (_abLoopStart >= 0) {
+		_abLoopButton->setText(rpl::single(QString("A")));
+		_abLoopButton->setTextFgOverride(std::nullopt);
+	} else {
+		_abLoopButton->setText(rpl::single(QString("AB")));
+		_abLoopButton->setTextFgOverride(std::nullopt);
+	}
 	resizeEvent(nullptr);
 }
 
@@ -489,6 +523,10 @@ void PlaybackControls::resizeEvent(QResizeEvent *e) {
 	if (_speedToggle) {
 		_speedToggle->moveToRight(right, st::mediaviewButtonsTop);
 		right += _speedToggle->width() + st::mediaviewPipButtonSkip;
+	}
+	if (_abLoopButton) {
+		_abLoopButton->moveToRight(right, st::mediaviewButtonsTop + (32 - _abLoopButton->height()) / 2);
+		right += _abLoopButton->width() + st::mediaviewPipButtonSkip;
 	}
 	_pictureInPicture->moveToRight(right, st::mediaviewButtonsTop);
 	right += _pictureInPicture->width() + st::mediaviewFullScreenButtonSkip;

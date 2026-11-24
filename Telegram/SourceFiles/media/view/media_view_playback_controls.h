@@ -18,6 +18,7 @@ class FadeAnimation;
 class IconButton;
 class MediaSlider;
 class PopupMenu;
+class RoundButton;
 } // namespace Ui
 
 namespace Media::Player {
@@ -55,6 +56,7 @@ public:
 		virtual void playbackControlsFromFullScreen() = 0;
 		virtual void playbackControlsToPictureInPicture() = 0;
 		virtual void playbackControlsRotate() = 0;
+		virtual void playbackControlsABLoopClicked() = 0;
 	};
 
 	struct TimestampData {
@@ -74,6 +76,7 @@ public:
 	void setInFullScreen(bool inFullScreen);
 	void updatePlaybackSpeed(float64 speed);
 	void updateSpeedToggleQuality();
+	void setABLoopState(crl::time start, crl::time end, bool enabled);
 	[[nodiscard]] bool hasTimestamps() const;
 	[[nodiscard]] std::optional<TimestampData> nextTimestamp(
 		float64 progress) const;
@@ -100,6 +103,7 @@ private:
 		const Player::TrackState &state) const;
 
 	void updateVolumeToggleIcon();
+	void updateABLoopButton();
 	void updateDownloadProgressPosition();
 
 	void updatePlayPauseResumeState(const Player::TrackState &state);
@@ -123,6 +127,9 @@ private:
 	QString _timeAlready, _timeLeft;
 	crl::time _seekPositionMs = -1;
 	crl::time _lastDurationMs = 0;
+	crl::time _abLoopStart = -1;
+	crl::time _abLoopEnd = -1;
+	bool _abLoopEnabled = false;
 	int64 _loadingReady = 0;
 	int64 _loadingTotal = 0;
 	int _loadingPercent = 0;
@@ -136,6 +143,7 @@ private:
 	object_ptr<Player::SettingsButton> _speedToggle;
 	object_ptr<Ui::IconButton> _fullScreenToggle;
 	object_ptr<Ui::IconButton> _pictureInPicture;
+	object_ptr<Ui::RoundButton> _abLoopButton;
 	object_ptr<Ui::LabelSimple> _playedAlready;
 	object_ptr<Ui::LabelSimple> _toPlayLeft;
 	object_ptr<Ui::LabelSimple> _downloadProgress = { nullptr };

@@ -1395,7 +1395,7 @@ bool Reader::checkForSomethingMoreReceived() {
 
 void Reader::loadAtOffset(uint32 offset) {
 	if (_loadingOffsets.add(offset)) {
-		_loader->load(offset);
+		_loader->loadUrgent(offset);
 	}
 }
 
