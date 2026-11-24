@@ -32,6 +32,7 @@ public:
 	[[nodiscard]] virtual int64 size() const = 0;
 
 	virtual void load(int64 offset) = 0;
+	virtual void loadUrgent(int64 offset) = 0;
 	virtual void cancel(int64 offset) = 0;
 	virtual void resetPriorities() = 0;
 	virtual void setPriority(int priority) = 0;
@@ -56,6 +57,7 @@ public:
 class PriorityQueue {
 public:
 	bool add(int64 value);
+	bool addAtTop(int64 value);
 	bool remove(int64 value);
 	void resetPriorities();
 	[[nodiscard]] bool empty() const;

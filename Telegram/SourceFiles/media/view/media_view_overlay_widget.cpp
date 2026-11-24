@@ -40,6 +40,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/format_values.h"
 #include "ui/item_text_options.h"
 #include "ui/painter.h"
+#include "ui/rp_widget.h"
 #include "ui/rect.h"
 #include "ui/power_saving.h"
 #include "ui/cached_round_corners.h"
@@ -369,6 +370,66 @@ void RefreshCaptionQuoteCaches(
 }
 
 } // namespace
+
+class SeekPreview final : public Ui::RpWidget {
+public:
+	static constexpr auto kWidth = 180;
+	static constexpr auto kHeight = 126;
+
+	explicit SeekPreview(QWidget *parent) : RpWidget(parent) {
+		setAttribute(Qt::WA_TransparentForMouseEvents);
+		resize(kWidth, kHeight);
+		hide();
+	}
+
+	void setContent(QImage frame, const QString &time) {
+		_frame = std::move(frame);
+		_time = time;
+		update();
+	}
+
+	void setTime(const QString &time) {
+		_time = time;
+		update();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = QPainter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		const auto videoRect = QRect(0, 0, width(), height() - 24);
+		p.setPen(Qt::NoPen);
+		p.setBrush(QColor(0, 0, 0, 205));
+		p.drawRoundedRect(rect(), 8, 8);
+		if (!_frame.isNull()) {
+			const auto scaled = _frame.scaled(
+				videoRect.size(),
+				Qt::KeepAspectRatio,
+				Qt::SmoothTransformation);
+			p.drawImage(
+				QRect(
+					videoRect.x() + (videoRect.width() - scaled.width()) / 2,
+					videoRect.y() + (videoRect.height() - scaled.height()) / 2,
+					scaled.width(),
+					scaled.height()),
+				scaled);
+		}
+		p.setPen(st::mediaviewPlaybackIconFg->c);
+		auto font = p.font();
+		font.setPixelSize(12);
+		font.setBold(true);
+		p.setFont(font);
+		p.drawText(
+			QRect(0, height() - 22, width(), 22),
+			Qt::AlignCenter,
+			_time);
+	}
+
+private:
+	QImage _frame;
+	QString _time;
+
+};
 
 class OverlayWidget::SponsoredButton : public Ui::RippleButton {
 public:
@@ -4880,6 +4941,12 @@ void OverlayWidget::startStreamingPlayer(
 		return;
 	}
 
+	if (_streamed) {
+		resetABLoop();
+	}
+	hideSeekPreview();
+	_seekPreviewLifetime.destroy();
+	_seekPreviewInstance.reset();
 	_streamedPosition = _document
 		? startStreaming.startTime
 		: _photo
@@ -5457,15 +5524,159 @@ void OverlayWidget::playbackControlsSeekProgress(crl::time position) {
 		_streamed->pausedBySeek = true;
 		playbackPauseResume();
 	}
+	_seekPreviewPosition = position;
+	showSeekPreview(position);
+	requestSeekPreviewFrame(position);
 }
 
 void OverlayWidget::playbackControlsSeekFinished(crl::time position) {
 	Expects(_streamed != nullptr);
 
+	hideSeekPreview();
 	_streamingStartPaused = !_streamed->pausedBySeek
 		&& !_streamed->instance.player().finished();
 	restartAtSeekPosition(position);
 	activateControls();
+}
+
+void OverlayWidget::showSeekPreview(crl::time position) {
+	if (!_streamed || _stories) {
+		return;
+	}
+	if (!_seekPreview) {
+		_seekPreview = new SeekPreview(_body);
+	}
+	_seekPreview->resize(SeekPreview::kWidth, SeekPreview::kHeight);
+	const auto controlsTop = _streamed->controls
+		? _streamed->controls->y()
+		: _body->height();
+	_seekPreview->move(
+		(_body->width() - _seekPreview->width()) / 2,
+		std::max(0, controlsTop - _seekPreview->height() - 8));
+	_seekPreview->setTime(Ui::FormatDurationText(position / crl::time(1000)));
+	_seekPreview->show();
+	_seekPreview->raise();
+}
+
+void OverlayWidget::ensureSeekPreviewInstance() {
+	if (_seekPreviewInstance || !_document || _stories) {
+		return;
+	}
+	_seekPreviewLifetime.destroy();
+	_seekPreviewInstance = std::make_unique<Streaming::Instance>(
+		_document,
+		fileOrigin(),
+		[] {});
+	_seekPreviewInstance->player().updates(
+	) | rpl::on_next_error([=](Streaming::Update &&) {
+		if (_seekPreview && _seekPreview->isVisible()) {
+			updateSeekPreviewFrame();
+		}
+	}, [=](Streaming::Error &&) {
+	}, _seekPreviewLifetime);
+}
+
+void OverlayWidget::requestSeekPreviewFrame(crl::time position) {
+	ensureSeekPreviewInstance();
+	if (!_seekPreviewInstance) {
+		return;
+	}
+	const auto now = crl::now();
+	const auto changed = position - _seekPreviewRequested;
+	if (now - _lastSeekPreviewRestart < 200
+		&& changed > -400
+		&& changed < 400) {
+		return;
+	}
+	_lastSeekPreviewRestart = now;
+	_seekPreviewRequested = position;
+	_seekPreviewInstance->play(Streaming::PlaybackOptions{
+		.mode = Streaming::Mode::Video,
+		.position = position,
+		.hwAllowed = false,
+		.seekable = true,
+		.loop = false,
+	});
+}
+
+void OverlayWidget::updateSeekPreviewFrame() {
+	if (!_seekPreview
+		|| !_seekPreview->isVisible()
+		|| !_seekPreviewInstance
+		|| _seekPreviewPosition < 0) {
+		return;
+	}
+	if (!_seekPreviewInstance->player().ready()) {
+		return;
+	}
+	auto request = Streaming::FrameRequest();
+	request.resize = QSize(SeekPreview::kWidth, SeekPreview::kHeight - 24);
+	const auto frame = _seekPreviewInstance->frame(request);
+	if (frame.isNull()) {
+		return;
+	}
+	_seekPreview->setContent(
+		frame,
+		Ui::FormatDurationText(_seekPreviewPosition / crl::time(1000)));
+}
+
+void OverlayWidget::hideSeekPreview() {
+	_seekPreviewPosition = -1;
+	_seekPreviewRequested = -1;
+	_lastSeekPreviewRestart = 0;
+	if (_seekPreviewInstance) {
+		_seekPreviewInstance->stop();
+	}
+	if (_seekPreview) {
+		_seekPreview->hide();
+	}
+}
+
+void OverlayWidget::playbackControlsABLoopClicked() {
+	if (!_streamed || _stories) {
+		return;
+	}
+	const auto position = std::max(_streamedPosition, crl::time(0));
+	const auto text = [](crl::time value) {
+		return Ui::FormatDurationText(value / crl::time(1000));
+	};
+	if (_abLoopEnabled) {
+		resetABLoop();
+		Ui::Toast::Show(QString::fromUtf8("已关闭区间循环"));
+	} else if (_abLoopStart < 0) {
+		_abLoopStart = position;
+		_abLoopGuardTill = 0;
+		if (_streamed->controls) {
+			_streamed->controls->setABLoopState(_abLoopStart, -1, false);
+		}
+		Ui::Toast::Show(QString::fromUtf8("A 点：%1").arg(text(position)));
+	} else if (position > _abLoopStart + 500) {
+		_abLoopEnd = position;
+		_abLoopEnabled = true;
+		_abLoopGuardTill = crl::now() + 1000;
+		if (_streamed->controls) {
+			_streamed->controls->setABLoopState(
+				_abLoopStart,
+				_abLoopEnd,
+				true);
+		}
+		restartAtSeekPosition(_abLoopStart);
+		Ui::Toast::Show(QString::fromUtf8("区间循环：%1 - %2").arg(
+			text(_abLoopStart),
+			text(_abLoopEnd)));
+	} else {
+		Ui::Toast::Show(QString::fromUtf8("B 点必须晚于 A 点"));
+	}
+}
+
+void OverlayWidget::resetABLoop() {
+	_abLoopStart = -1;
+	_abLoopEnd = -1;
+	_abLoopGuardTill = 0;
+	_abLoopEnabled = false;
+	if (_streamed && _streamed->controls) {
+		_streamed->controls->setABLoopState(-1, -1, false);
+	}
 }
 
 void OverlayWidget::playbackControlsVolumeChanged(float64 volume) {
@@ -5873,6 +6084,15 @@ void OverlayWidget::updatePlaybackState() {
 	const auto state = _streamed->instance.player().prepareLegacyState();
 	if (state.position != kTimeUnknown && state.length != kTimeUnknown) {
 		_streamedPosition = state.position;
+		if (_abLoopEnabled
+			&& _abLoopEnd > _abLoopStart
+			&& state.position >= _abLoopEnd
+			&& !_streamed->instance.player().paused()
+			&& crl::now() >= _abLoopGuardTill) {
+			_abLoopGuardTill = crl::now() + 1000;
+			restartAtSeekPosition(_abLoopStart);
+			return;
+		}
 		if (_streamed->controls) {
 			_streamed->controls->updatePlayback(state);
 			_streamed->controls->updateSpeedToggleQuality();

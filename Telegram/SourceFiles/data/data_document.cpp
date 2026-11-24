@@ -1633,7 +1633,17 @@ bool DocumentData::useStreamingLoader() const {
 }
 
 bool DocumentData::canBeStreamed() const {
-	return hasRemoteLocation() && supportsStreaming();
+	if (!hasRemoteLocation()) {
+		return false;
+	} else if (supportsStreaming()) {
+		return true;
+	}
+	// Like mobile clients, optimistically attempt streaming for video
+	// files even when the server didn't mark them as streamable (for
+	// example, an mp4 with the moov atom at the end of the file): the
+	// open either succeeds through ranged tail fetch, or fails fast
+	// and falls back to a full download.
+	return isVideoFile() && !isStreamingNotSupported();
 }
 
 void DocumentData::setInappPlaybackFailed() {
@@ -1892,6 +1902,10 @@ bool DocumentData::supportsStreaming() const {
 void DocumentData::setNotSupportsStreaming() {
 	_flags &= ~kStreamingSupportedMask;
 	_flags |= kStreamingSupportedNo;
+}
+
+bool DocumentData::isStreamingNotSupported() const {
+	return (_flags & kStreamingSupportedMask) == kStreamingSupportedNo;
 }
 
 void DocumentData::setMaybeSupportsStreaming(bool supports) {
