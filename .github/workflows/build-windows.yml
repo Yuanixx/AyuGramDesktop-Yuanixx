@@ -89,9 +89,16 @@ jobs:
           key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-libs
           restore-keys: ${{ runner.OS }}-libs-
 
+      - name: Point gyp at the active Visual Studio.
+        run: |
+          if "%VSINSTALLDIR%"=="" exit /b 1
+          echo GYP_MSVS_OVERRIDE_PATH=%VSINSTALLDIR%>>%GITHUB_ENV%
+          echo gyp will use %VSINSTALLDIR%
+
       - name: Libraries.
         env:
-          GYP_MSVS_OVERRIDE_PATH: 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\'
+          # gyp still needs a VS version name; v143 projects are emitted so the
+          # pinned 14.44 toolset keeps being used.
           GYP_MSVS_VERSION: 2022
         run: |
           cd %TBUILD%
