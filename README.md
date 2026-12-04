@@ -4,6 +4,11 @@
 
 [ English  |   [Русский](README-RU.md) ]
 
+> **Personal fork — not an official build.**
+> This is my own working copy of [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop), kept to build a
+> Windows client for myself. It is not affiliated with, endorsed by, or supported by the AyuGram team, and no
+> binaries are published here — get releases from upstream. Details in [Fork notes](#fork-notes).
+
 ## Features
 
 - Full ghost mode (flexible)
@@ -124,6 +129,25 @@ dnf install ayugram-desktop
 Flatpak: https://github.com/0FL01/AyuGramDesktop-flatpak
 
 Or follow the [official guide](https://github.com/AyuGram/AyuGramDesktop/blob/dev/docs/building-linux.md).
+
+## Fork notes
+
+This fork tracks `AyuGram/AyuGramDesktop` `dev`. `dev` is the only branch I keep buildable; `feat/*` branches
+are experiments that may be dropped without notice.
+
+What differs from upstream:
+
+- **Windows x64 is built on GitHub Actions** — `.github/workflows/build-windows.yml`, manual trigger only, no
+  push or pull request runs. The build uses my own Telegram API credentials, injected as repository secrets and
+  never committed or logged.
+- **Crash reporting and auto-update are off at configure time** (`DESKTOP_APP_DISABLE_CRASH_REPORTS=ON`,
+  `DESKTOP_APP_DISABLE_AUTOUPDATE=ON`).
+- `Telegram/build/prepare/prepare.py` installs the msys64 toolchain from the `msys` repository, because the
+  `mingw64` mirror reachable from the runner no longer carries `mingw-w64-x86_64-diffutils`.
+
+Nothing built here is redistributed: if you want AyuGram, use the
+[official releases](https://github.com/AyuGram/AyuGramDesktop/releases). Upstream credits and the license
+(GPL-3.0 with the OpenSSL exception) are kept unchanged.
 
 ## Donation
 
