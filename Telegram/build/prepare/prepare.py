@@ -480,7 +480,7 @@ win:
     bash -c "pacman-key --init; pacman-key --populate"
     bash -c "pacman -Syy --noconfirm --disable-download-timeout"
     bash -c "pacman -S --noconfirm --needed --disable-download-timeout make diffutils gperf nasm perl pkgconf"
-    bash -c "cp /usr/bin/gperf.exe /usr/bin/msys-2.0.dll /mingw64/bin/"
+    bash -c "pacman -S --noconfirm --needed --disable-download-timeout mingw-w64-x86_64-gperf"
 """, 'ThirdParty')
 
 stage('python', """
