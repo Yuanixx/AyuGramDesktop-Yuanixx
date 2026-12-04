@@ -270,6 +270,8 @@ def filterByPlatform(commands):
     return [result, dependencies, version]
 
 def stage(name, commands, location = 'Libraries'):
+    if name in [s for s in os.environ.get('PREPARE_SKIP', '').split(',') if s]:
+        return
     if location == 'Libraries':
         directory = libsDir
     elif location == 'ThirdParty':

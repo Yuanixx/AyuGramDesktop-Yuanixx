@@ -100,6 +100,9 @@ jobs:
           # gyp still needs a VS version name; v143 projects are emitted so the
           # pinned 14.44 toolset keeps being used.
           GYP_MSVS_VERSION: 2022
+          # breakpad/stackwalk are only needed when crash reporting is on. The
+          # runner image ships no ATL, so dump_syms cannot build at all.
+          PREPARE_SKIP: 'breakpad,stackwalk'
         run: |
           cd %TBUILD%
           %REPO_NAME%\Telegram\build\prepare\win.bat silent
