@@ -52,6 +52,10 @@ jobs:
         name: Native Tools Command Prompt.
         with:
           arch: x64
+          # The runner image exposes VS 18 (v145) as default. Pin the v143
+          # line: v145 drops Windows 7 support and its preprocessor rejects
+          # __has_include_next, which dav1d's MSVC stdatomic shim relies on.
+          toolset: 14.44
 
       - name: Clone.
         uses: actions/checkout@v4
