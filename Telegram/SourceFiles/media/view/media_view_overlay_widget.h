@@ -77,6 +77,7 @@ namespace Media::Streaming {
 struct Information;
 struct Update;
 struct FrameWithInfo;
+class Instance;
 enum class Error;
 } // namespace Media::Streaming
 
@@ -91,6 +92,7 @@ class VideoStream;
 class PlaybackSponsored;
 class GroupThumbs;
 class Pip;
+class SeekPreview;
 
 class OverlayWidget final
 	: public ClickHandlerHost
@@ -259,6 +261,7 @@ private:
 	void playbackControlsFromFullScreen() override;
 	void playbackControlsToPictureInPicture() override;
 	void playbackControlsRotate() override;
+	void playbackControlsABLoopClicked() override;
 
 	void smtcPlay() override;
 	void smtcPause() override;
@@ -454,6 +457,7 @@ private:
 	void seekRelativeTime(crl::time time);
 	void restartAtProgress(float64 progress);
 	void restartAtSeekPosition(crl::time position);
+	void resetABLoop();
 	void flushPendingFrameStep();
 
 	void refreshClipControllerGeometry();
@@ -724,6 +728,10 @@ private:
 	std::unique_ptr<PipWrap> _pip;
 	QImage _streamedQualityChangeFrame;
 	crl::time _streamedPosition = 0;
+	crl::time _abLoopStart = -1;
+	crl::time _abLoopEnd = -1;
+	crl::time _abLoopGuardTill = 0;
+	bool _abLoopEnabled = false;
 	SystemMediaControlsVideoSink *_smtcSink = nullptr;
 	DocumentData *_smtcDocument = nullptr;
 	bool _smtcThumbnailSet = false;

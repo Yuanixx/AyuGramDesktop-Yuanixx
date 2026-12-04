@@ -40,6 +40,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/format_values.h"
 #include "ui/item_text_options.h"
 #include "ui/painter.h"
+#include "ui/rp_widget.h"
 #include "ui/rect.h"
 #include "ui/power_saving.h"
 #include "ui/cached_round_corners.h"
@@ -4880,6 +4881,9 @@ void OverlayWidget::startStreamingPlayer(
 		return;
 	}
 
+	if (_streamed) {
+		resetABLoop();
+	}
 	_streamedPosition = _document
 		? startStreaming.startTime
 		: _photo
@@ -5468,6 +5472,53 @@ void OverlayWidget::playbackControlsSeekFinished(crl::time position) {
 	activateControls();
 }
 
+void OverlayWidget::playbackControlsABLoopClicked() {
+	if (!_streamed || _stories) {
+		return;
+	}
+	const auto position = std::max(_streamedPosition, crl::time(0));
+	const auto text = [](crl::time value) {
+		return Ui::FormatDurationText(value / crl::time(1000));
+	};
+	if (_abLoopEnabled) {
+		resetABLoop();
+		Ui::Toast::Show(QString::fromUtf8("已关闭区间循环"));
+	} else if (_abLoopStart < 0) {
+		_abLoopStart = position;
+		_abLoopGuardTill = 0;
+		if (_streamed->controls) {
+			_streamed->controls->setABLoopState(_abLoopStart, -1, false);
+		}
+		Ui::Toast::Show(QString::fromUtf8("A 点：%1").arg(text(position)));
+	} else if (position > _abLoopStart + 500) {
+		_abLoopEnd = position;
+		_abLoopEnabled = true;
+		_abLoopGuardTill = crl::now() + 1000;
+		if (_streamed->controls) {
+			_streamed->controls->setABLoopState(
+				_abLoopStart,
+				_abLoopEnd,
+				true);
+		}
+		restartAtSeekPosition(_abLoopStart);
+		Ui::Toast::Show(QString::fromUtf8("区间循环：%1 - %2").arg(
+			text(_abLoopStart),
+			text(_abLoopEnd)));
+	} else {
+		Ui::Toast::Show(QString::fromUtf8("B 点必须晚于 A 点"));
+	}
+}
+
+void OverlayWidget::resetABLoop() {
+	_abLoopStart = -1;
+	_abLoopEnd = -1;
+	_abLoopGuardTill = 0;
+	_abLoopEnabled = false;
+	if (_streamed && _streamed->controls) {
+		_streamed->controls->setABLoopState(-1, -1, false);
+	}
+}
+
 void OverlayWidget::playbackControlsVolumeChanged(float64 volume) {
 	if (_streamed) {
 		Player::mixer()->setVideoVolume(volume);
@@ -5873,6 +5924,15 @@ void OverlayWidget::updatePlaybackState() {
 	const auto state = _streamed->instance.player().prepareLegacyState();
 	if (state.position != kTimeUnknown && state.length != kTimeUnknown) {
 		_streamedPosition = state.position;
+		if (_abLoopEnabled
+			&& _abLoopEnd > _abLoopStart
+			&& state.position >= _abLoopEnd
+			&& !_streamed->instance.player().paused()
+			&& crl::now() >= _abLoopGuardTill) {
+			_abLoopGuardTill = crl::now() + 1000;
+			restartAtSeekPosition(_abLoopStart);
+			return;
+		}
 		if (_streamed->controls) {
 			_streamed->controls->updatePlayback(state);
 			_streamed->controls->updateSpeedToggleQuality();
