@@ -100,6 +100,10 @@ jobs:
           del /S Libraries\*.pch
           del /S Libraries\*.obj
 
+      - name: Report disk.
+        run: |
+          powershell -Command "Get-PSDrive C | ForEach-Object { 'C: free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }"
+
       - name: Telegram Desktop build.
         env:
           API_ID: ${{ secrets.TDESKTOP_API_ID }}
