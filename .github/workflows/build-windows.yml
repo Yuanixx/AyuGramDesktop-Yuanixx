@@ -160,16 +160,20 @@ jobs:
           -D TDESKTOP_API_HASH=%API_HASH% ^
           -D CMAKE_CONFIGURATION_TYPES=%CMAKE_CONFIG% ^
           -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF ^
-          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=None ^
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
 
-          cmake --build ..\out --config %CMAKE_CONFIG% --parallel
+          rem Four concurrent cl.exe processes exhaust 16 GB of RAM on the
+          rem biggest translation units (tray.cpp, the rcc emoji blobs) and
+          rem fail with error C1060. Three keeps each process in its own
+          rem address space budget; no debug info keeps the objects small.
+          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 3
 
       - name: Diagnose disk on failure.
         if: failure()
         run: |
-          powershell -NoProfile -Command "$d = Get-PSDrive C; 'free GB: ' + [math]::Round($d.Free/1GB,1); foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }"
+          powershell -NoProfile -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }; foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }"
 
       - name: Move artifact.
         run: |
