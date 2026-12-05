@@ -177,11 +177,13 @@ jobs:
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
 
-          rem Four concurrent cl.exe processes exhaust 16 GB of RAM on the
-          rem biggest translation units (tray.cpp, the rcc emoji blobs) and
-          rem fail with error C1060. Two leaves each compiler process enough
-          rem headroom; with the dependency cache in place a run is cheap.
-          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 2
+          rem The runner has 4 vCPU, so two jobs left half the machine idle.
+          rem The earlier C1060 storm happened while debug info was still
+          rem emitted; DEBUG_INFORMATION_FORMAT is empty above, which keeps
+          rem each cl.exe well under 2 GB. /Zm raises the compiler heap
+          rem ceiling that the rcc emoji blobs used to trip over.
+          set CL=/Zm2000
+          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 4
 
       - name: Diagnose disk on failure.
         if: failure()
