@@ -15,9 +15,9 @@ on:
         type: string
         default: ''
       mode:
-        description: 'Configure only (fast smoke test) or full build'
+        description: 'Configure only, probe compiler memory, or full build'
         type: choice
-        options: [full, configure]
+        options: [full, configure, probe]
         default: full
 
 # Manual triggers are frequent while iterating; queue them instead of killing
@@ -219,7 +219,7 @@ jobs:
         run: |
           powershell -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB' }"
 
-      - name: Telegram Desktop build.
+      - name: Configure.
         env:
           API_ID: ${{ secrets.TDESKTOP_API_ID }}
           API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
@@ -236,10 +236,56 @@ jobs:
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
           if errorlevel 1 exit /b 1
 
-          if /i "%MODE%"=="configure" (
-            echo Configure succeeded. MODE=configure, skipping the compiler stage.
-            exit /b 0
-          )
+          if /i "%MODE%"=="configure" echo Configure succeeded. MODE=configure, skipping the compiler stage.
+
+      - name: Probe the compiler memory ceiling.
+        # One job at a time, nine minutes, sampled every minute. Answers the
+        # question the last failure left open: does a *single* cl.exe fail to
+        # map the precompiled header, or only several of them together? The
+        # size of the .pch and the commit headroom decide the next move.
+        if: inputs.mode == 'probe'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = "$env:TBUILD\$env:REPO_NAME\out"
+          $log = "$env:TBUILD\probe-build.log"
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          "RAM={0}GB commitLimit={1}GB commitFree={2}GB" -f `
+            [math]::Round($os.TotalVisibleMemorySize/1MB,1), `
+            [math]::Round($os.TotalVirtualMemorySize/1MB,1), `
+            [math]::Round($os.FreeVirtualMemory/1MB,1)
+          Get-CimInstance Win32_PageFileUsage | ForEach-Object {
+            "pagefile {0} allocated={1}GB peak={2}GB" -f $_.Name, [math]::Round($_.AllocatedBaseSize/1024,1), [math]::Round($_.PeakUsage/1024,1)
+          }
+
+          $p = Start-Process -FilePath 'cmd.exe' `
+            -ArgumentList '/c', "cmake --build ..\out --config $env:CMAKE_CONFIG --parallel 1 > `"$log`" 2>&1" `
+            -WorkingDirectory "$env:TBUILD\$env:REPO_NAME\Telegram" -PassThru -WindowStyle Hidden
+
+          for ($i = 1; $i -le 9; $i++) {
+            Start-Sleep -Seconds 60
+            $p.Refresh()
+            $cl = @(Get-Process cl -ErrorAction SilentlyContinue)
+            $ws = 0
+            if ($cl.Count -gt 0) { $ws = [math]::Round((($cl | Measure-Object WorkingSet64 -Sum).Sum)/1GB,2) }
+            $o = Get-CimInstance Win32_OperatingSystem
+            "t+{0}min cl={1} workingSet={2}GB commitFree={3}GB" -f $i, $cl.Count, $ws, [math]::Round($o.FreeVirtualMemory/1MB,1)
+            if ($p.HasExited) { "build exited early with code $($p.ExitCode)"; break }
+          }
+
+          Get-ChildItem -Path $out -Recurse -Include *.pch -ErrorAction SilentlyContinue |
+            ForEach-Object { "pch {0}GB {1}" -f [math]::Round($_.Length/1GB,2), $_.FullName }
+          "--- first compiler errors seen ---"
+          if (Test-Path $log) {
+            Select-String -Path $log -Pattern 'error C\d+' | Select-Object -First 4 | ForEach-Object { $_.Line }
+          }
+          Get-Process cl,MSBuild -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - name: Telegram Desktop build.
+        if: inputs.mode == 'full'
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
 
           rem Three jobs, not four. The failure above happened while four
           rem cl.exe processes each mapped the PCH and the box ran out of
