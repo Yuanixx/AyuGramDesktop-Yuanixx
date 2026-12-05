@@ -72,12 +72,14 @@ jobs:
           exit /b 0
 
       - name: Prepare directories.
-        # D: has ~220 GB free while the system volume has ~30 GB. Keeping the
-        # 18 GB of object files and the 7.6 GB of Libraries off C: removes the
-        # disk ceiling entirely instead of fighting it with deletions.
+        # GITHUB_WORKSPACE is D:\a\<repo>\<repo> on this image: the data volume
+        # has ~220 GB free while the system volume has ~30 GB. Anchoring TBUILD
+        # there keeps the 18 GB of object files and the 7.6 GB of Libraries off
+        # C: and removes the disk ceiling entirely. It also has to live inside
+        # the workspace: actions/checkout refuses any path outside it.
         run: |
-          mkdir D:\TBuild\Libraries
-          echo TBUILD=D:\TBuild>>%GITHUB_ENV%
+          mkdir %GITHUB_WORKSPACE%\Libraries
+          echo TBUILD=%GITHUB_WORKSPACE%>>%GITHUB_ENV%
 
       - name: Get repository name.
         shell: bash
@@ -97,7 +99,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           submodules: recursive
-          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+          path: ${{ env.REPO_NAME }}
 
       - name: Set up environment paths.
         shell: bash
