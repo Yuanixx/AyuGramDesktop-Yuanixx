@@ -40,13 +40,24 @@ jobs:
     steps:
       - name: Free runner disk space.
         run: |
-          rem The image keeps 12.6 GB of .NET SDKs that this build never touches.
-          rem Removing it is the only way to fit Libraries plus a full Release
-          rem build on a 14 GB disk. hostedtoolcache must stay: the Python
-          rem that prepare.py runs comes from there.
+          rem The image carries ~30 GB free out of a 150 GB volume and the rest
+          rem is a workstation toolchain this build never touches. Remove the
+          rem unused components measured on the runner: .NET SDKs 12.6 GB,
+          rem LLVM 2.4 GB, MongoDB 1.9 GB, MySQL 0.6 GB, SQL Server tools
+          rem 0.4 GB, R 0.2 GB, Selenium 0.1 GB, plus the MSI cache 6.2 GB.
+          rem Keep: VC tools, Windows Kits, hostedtoolcache (prepare.py needs
+          rem the Python there), chocolatey (ninja), Git, PowerShell, Strawberry.
           rmdir /s /q "C:\Program Files\dotnet" 2>nul
           rmdir /s /q "C:\Program Files\Android" 2>nul
           rmdir /s /q "C:\Program Files\Google" 2>nul
+          rmdir /s /q "C:\Program Files\LLVM" 2>nul
+          rmdir /s /q "C:\Program Files (x86)\LLVM" 2>nul
+          rmdir /s /q "C:\Program Files\MongoDB" 2>nul
+          rmdir /s /q "C:\Program Files\MySQL" 2>nul
+          rmdir /s /q "C:\Program Files\Microsoft SQL Server" 2>nul
+          rmdir /s /q "C:\Program Files\R" 2>nul
+          rmdir /s /q "C:\SeleniumWebDrivers" 2>nul
+          rmdir /s /q "C:\Windows\Installer" 2>nul
           exit /b 0
 
       - name: Prepare directories.
