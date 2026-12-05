@@ -168,9 +168,18 @@ jobs:
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
 
+          rem prepare.py is what installs ThirdParty\python, and the Libraries
+          rem cache skips prepare.py entirely. CMake still wants an interpreter
+          rem for the D3D compiler probe, so borrow the image's own Python.
+          set PYTHON_EXE=
+          for /d %%d in ("C:\hostedtoolcache\windows\Python\3.*") do if exist "%%~d\x64\python.exe" set PYTHON_EXE=%%~d\x64\python.exe
+          if not defined PYTHON_EXE exit /b 1
+          "%PYTHON_EXE%" -c "import sys;print(sys.version)" || exit /b 1
+
           call configure.bat x64 ^
           -D TDESKTOP_API_ID=%API_ID% ^
           -D TDESKTOP_API_HASH=%API_HASH% ^
+          -D Python3_EXECUTABLE="%PYTHON_EXE%" ^
           -D CMAKE_CONFIGURATION_TYPES=%CMAKE_CONFIG% ^
           -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF ^
           -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
