@@ -58,6 +58,9 @@ jobs:
           rmdir /s /q "C:\Program Files\R" 2>nul
           rmdir /s /q "C:\SeleniumWebDrivers" 2>nul
           rmdir /s /q "C:\Windows\Installer" 2>nul
+          rem Visual Studio installer payload cache: only used for repair or
+          rem uninstall of VC packages, never by cl.exe or MSBuild.
+          rmdir /s /q "C:\ProgramData\Package Cache" 2>nul
           exit /b 0
 
       - name: Prepare directories.
@@ -132,6 +135,11 @@ jobs:
       - name: Free up some disk space.
         run: |
           cd %TBUILD%
+          rem Qt is built into Libraries\win64\qt_5.15.19 and installed into
+          rem Qt-5.15.19. The application only ever references the install
+          rem tree (CMakeCache: Qt5_DIR=...\Qt-5.15.19\lib\cmake\Qt5), so the
+          rem 7.9 GB build tree is dead weight from here on.
+          rmdir /s /q Libraries\win64\qt_5.15.19 2>nul
           del /S Libraries\*.pdb
           del /S Libraries\*.pch
           del /S Libraries\*.obj
@@ -157,6 +165,11 @@ jobs:
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
 
           cmake --build ..\out --config %CMAKE_CONFIG% --parallel
+
+      - name: Diagnose disk on failure.
+        if: failure()
+        run: |
+          powershell -NoProfile -Command "$d = Get-PSDrive C; 'free GB: ' + [math]::Round($d.Free/1GB,1); foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }"
 
       - name: Move artifact.
         run: |
