@@ -14,10 +14,17 @@ on:
         description: 'Git ref to build (empty = branch selected in the UI)'
         type: string
         default: ''
+      mode:
+        description: 'Configure only (fast smoke test) or full build'
+        type: choice
+        options: [full, configure]
+        default: full
 
+# Manual triggers are frequent while iterating; queue them instead of killing
+# whatever is already compiling.
 concurrency:
   group: windows-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -32,6 +39,7 @@ jobs:
       UPLOAD_ARTIFACT: 'true'
       PREPARE_PATH: 'Telegram/build/prepare/prepare.py'
       CMAKE_CONFIG: ${{ inputs.configuration }}
+      MODE: ${{ inputs.mode }}
 
     defaults:
       run:
@@ -100,11 +108,38 @@ jobs:
 
       - name: ThirdParty cache.
         id: cache-third-party
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
           key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-third-party
           restore-keys: ${{ runner.OS }}-third-party-
+
+      - name: ThirdParty python.
+        # prepare.py creates this venv, and it only runs when the Libraries
+        # cache misses. CMakeLists.txt:42 assigns Python3_EXECUTABLE with a
+        # plain set(), which shadows any -D from the command line, so the venv
+        # has to physically exist at ThirdParty\python\Scripts\python.exe.
+        id: thirdparty-python
+        run: |
+          if not exist %TBUILD%\ThirdParty mkdir %TBUILD%\ThirdParty
+          if exist %TBUILD%\ThirdParty\python\Scripts\python.exe exit /b 0
+          set PY_BOOTSTRAP=
+          for /d %%d in ("C:\hostedtoolcache\windows\Python\3.*") do if exist "%%~d\x64\python.exe" set PY_BOOTSTRAP=%%~d\x64\python.exe
+          if not defined PY_BOOTSTRAP exit /b 1
+          echo Bootstrapping venv from %PY_BOOTSTRAP%
+          "%PY_BOOTSTRAP%" -m venv %TBUILD%\ThirdParty\python || exit /b 1
+          "%TBUILD%\ThirdParty\python\Scripts\python.exe" -m pip install --disable-pip-version-check --no-warn-script-location pywin32 six meson || exit /b 1
+          "%TBUILD%\ThirdParty\python\Scripts\python.exe" -c "import win32api, six" || exit /b 1
+
+      - name: Save ThirdParty cache.
+        # Saved before the compiler stage for the same reason as Libraries.
+        # Gated on the bootstrap step so a half-built venv never gets written
+        # under an immutable cache key.
+        if: always() && steps.cache-third-party.outputs.cache-hit != 'true' && steps.thirdparty-python.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
 
       - name: Libraries cache.
         id: cache-libs
@@ -168,30 +203,23 @@ jobs:
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
 
-          rem prepare.py is what installs ThirdParty\python, and the Libraries
-          rem cache skips prepare.py entirely. CMake still wants an interpreter
-          rem for the D3D compiler probe, so borrow the image's own Python.
-          set PYTHON_EXE=
-          for /d %%d in ("C:\hostedtoolcache\windows\Python\3.*") do if exist "%%~d\x64\python.exe" set PYTHON_EXE=%%~d\x64\python.exe
-          if not defined PYTHON_EXE exit /b 1
-          "%PYTHON_EXE%" -c "import sys;print(sys.version)" || exit /b 1
-
           call configure.bat x64 ^
           -D TDESKTOP_API_ID=%API_ID% ^
           -D TDESKTOP_API_HASH=%API_HASH% ^
-          -D Python3_EXECUTABLE="%PYTHON_EXE%" ^
           -D CMAKE_CONFIGURATION_TYPES=%CMAKE_CONFIG% ^
           -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF ^
           -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          if errorlevel 1 exit /b 1
 
-          rem The runner has 4 vCPU, so two jobs left half the machine idle.
-          rem The earlier C1060 storm happened while debug info was still
-          rem emitted; DEBUG_INFORMATION_FORMAT is empty above, which keeps
-          rem each cl.exe well under 2 GB. /Zm raises the compiler heap
-          rem ceiling that the rcc emoji blobs used to trip over.
-          set CL=/Zm2000
+          if /i "%MODE%"=="configure" (
+            echo Configure succeeded. MODE=configure, skipping the compiler stage.
+            exit /b 0
+          )
+
+          rem All four cores; the runner has exactly 4 vCPU. The earlier C1060
+          rem storm happened while debug info was still emitted.
           cmake --build ..\out --config %CMAKE_CONFIG% --parallel 4
 
       - name: Diagnose disk on failure.
@@ -200,6 +228,7 @@ jobs:
           powershell -NoProfile -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }; foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }"
 
       - name: Move artifact.
+        if: inputs.mode == 'full'
         run: |
           set OUT=%TBUILD%\%REPO_NAME%\out\%CMAKE_CONFIG%
           mkdir artifact
@@ -207,7 +236,7 @@ jobs:
           if exist %OUT%\Updater.exe move %OUT%\Updater.exe artifact\
 
       - name: Upload artifact.
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.mode == 'full' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: AyuGram-windows-x64-${{ env.CMAKE_CONFIG }}
