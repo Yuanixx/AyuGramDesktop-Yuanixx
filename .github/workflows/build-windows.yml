@@ -144,6 +144,7 @@ jobs:
         # Gated on the bootstrap step so a half-built venv never gets written
         # under an immutable cache key.
         if: always() && steps.cache-third-party.outputs.cache-hit != 'true' && steps.thirdparty-python.outcome == 'success'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
@@ -159,6 +160,17 @@ jobs:
           # caches, so the raw 21 GB Libraries can never be stored, while
           # this pruned form can.
           key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-libs-pruned
+
+      - name: Report the Libraries cache decision.
+        # The restore step cannot be inspected until the job is over, and a
+        # miss costs two hours of dependency work. Print what the lookup
+        # actually returned so a miss is explained by the log, not guessed.
+        env:
+          LIBS_KEY: ${{ steps.cache-libs.outputs.cache-primary-key }}
+          LIBS_HIT: ${{ steps.cache-libs.outputs.cache-hit }}
+        run: |
+          echo requested key: %LIBS_KEY%
+          echo cache-hit: [%LIBS_HIT%]
 
       - name: Point gyp at the active Visual Studio.
         run: |
@@ -195,6 +207,9 @@ jobs:
         # Runs before the app build on purpose: if the compiler stage fails we
         # still keep the two hours of dependency work for the next attempt.
         if: steps.cache-libs.outputs.cache-hit != 'true'
+        # Cache keys are immutable, so a key that already exists makes the
+        # reservation fail. That must never take down two hours of build work.
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ${{ env.TBUILD }}\Libraries
