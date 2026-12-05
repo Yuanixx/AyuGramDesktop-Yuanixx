@@ -72,10 +72,12 @@ jobs:
           exit /b 0
 
       - name: Prepare directories.
+        # D: has ~220 GB free while the system volume has ~30 GB. Keeping the
+        # 18 GB of object files and the 7.6 GB of Libraries off C: removes the
+        # disk ceiling entirely instead of fighting it with deletions.
         run: |
-          mkdir %userprofile%\TBuild\Libraries
-          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
-          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          mkdir D:\TBuild\Libraries
+          echo TBUILD=D:\TBuild>>%GITHUB_ENV%
 
       - name: Get repository name.
         shell: bash
@@ -111,8 +113,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
-          key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-third-party
-          restore-keys: ${{ runner.OS }}-third-party-
+          # The "-d" suffix is not cosmetic: a venv is not relocatable, and the
+          # cached one was created under C:\Users\runneradmin\TBuild. Restoring
+          # it into D:\TBuild would leave python.exe present but unusable, and
+          # the bootstrap step below would skip it. New key, one clean rebuild.
+          key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-third-party-d
+          restore-keys: ${{ runner.OS }}-third-party-d-
 
       - name: ThirdParty python.
         # prepare.py creates this venv, and it only runs when the Libraries
@@ -194,7 +200,7 @@ jobs:
 
       - name: Report disk.
         run: |
-          powershell -Command "Get-PSDrive C | ForEach-Object { 'C: free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }"
+          powershell -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB' }"
 
       - name: Telegram Desktop build.
         env:
@@ -218,9 +224,14 @@ jobs:
             exit /b 0
           )
 
-          rem All four cores; the runner has exactly 4 vCPU. The earlier C1060
-          rem storm happened while debug info was still emitted.
-          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 4
+          rem Three jobs, not four. The failure above happened while four
+          rem cl.exe processes each mapped the PCH and the box ran out of
+          rem commit charge (C3859 "Failed to create virtual memory for PCH",
+          rem then C1076 "internal heap limit reached") on the rcc blobs.
+          rem /Zm only raises the per-process heap ceiling, so the job count
+          rem is what has to come down.
+          set CL=/Zm2000
+          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 3
 
       - name: Diagnose disk on failure.
         if: failure()
