@@ -105,23 +105,29 @@ jobs:
         shell: bash
         run: echo "CACHE_KEY=$(sha256sum $TBUILD/$REPO_NAME/$PREPARE_PATH | awk '{ print $1 }')" >> $GITHUB_ENV
 
-      - name: Cap cl.exe at two child processes.
+      - name: Cap cl.exe at one child process.
         # cmake/options_win.cmake (the cmake_helpers submodule) passes bare /MP,
         # so cl spawns one child per logical CPU. The probe measured five
         # concurrent cl.exe on a box with a 18.9 GB commit limit (16 GB RAM
         # plus a 2.9 GB pagefile), and the C3859 "unable to commit memory
         # across file map" storm was exactly that: the PCH could not be
         # committed. cmake --parallel never controlled this, because /MP comes
-        # from the compile options, not from MSBuild. /MP2 caps it at three.
+        # from the compile options, not from MSBuild.
+        #
+        # /MP2 stopped the C3859 storm but left four TUs dying of C1060
+        # "compiler is out of heap space" deep inside <memory> and
+        # <type_traits>: three concurrent compilers still overrun the commit
+        # limit while tray.cpp / mainwidget.cpp / apiwrap.cpp are in flight.
+        # /MP1 leaves two, which the 18.9 GB limit can carry.
         shell: powershell
         run: |
           $p = "$env:TBUILD\$env:REPO_NAME\cmake\options_win.cmake"
           $t = [System.IO.File]::ReadAllText($p)
           $n = ([regex]::Matches($t, '/MP\s')).Count
-          $t = [regex]::Replace($t, '/MP\s', '/MP2 ')
+          $t = [regex]::Replace($t, '/MP\s', '/MP1 ')
           [System.IO.File]::WriteAllText($p, $t)
           "patched /MP occurrences: $n"
-          Select-String -Path $p -Pattern '/MP2' | ForEach-Object { $_.Line.Trim() }
+          Select-String -Path $p -Pattern '/MP1' | ForEach-Object { $_.Line.Trim() }
 
       - name: Report the commit limit.
         shell: powershell
@@ -311,18 +317,24 @@ jobs:
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
 
-          rem cl.exe concurrency is capped at three by the /MP2 patch applied
+          rem cl.exe concurrency is capped at two by the /MP1 patch applied
           rem above; this flag only decides how many projects MSBuild may run
           rem side by side, and there are far fewer projects than cores.
-          rem /Zm raises the internal heap ceiling for the biggest translation
-          rem units, which is the second half of the C1076 failure.
+          rem /Zm raises the internal heap ceiling of a single compiler.
           set CL=/Zm2000
+
+          rem Sample commit headroom for the whole build. Two compilers should
+          rem stay far inside 18.9 GB; if C1060 comes back, the log has to show
+          rem how close to the wall it actually got instead of another guess.
+          del /q %TBUILD%\mem.log 2>nul
+          start "" /b powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 300;$i++){ $o=Get-CimInstance Win32_OperatingSystem; $c=@(Get-Process cl -ErrorAction SilentlyContinue); $w=0; if($c.Count){$w=[math]::Round((($c|Measure-Object WorkingSet64 -Sum).Sum)/1GB,2)}; ('{0} cl={1} ws={2}GB commitFree={3}GB' -f (Get-Date -Format 'HH:mm:ss'), $c.Count, $w, [math]::Round($o.FreeVirtualMemory/1MB,1)) | Out-File -Append -Encoding ascii '%TBUILD%\mem.log'; Start-Sleep 60 }"
+
           cmake --build ..\out --config %CMAKE_CONFIG% --parallel 3
 
       - name: Diagnose disk on failure.
         if: failure()
         run: |
-          powershell -NoProfile -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }; foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }"
+          powershell -NoProfile -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }; foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }; if (Test-Path '%TBUILD%\mem.log') { '--- commit samples ---'; Get-Content '%TBUILD%\mem.log' -Tail 12 }"
 
       - name: Move artifact.
         if: inputs.mode == 'full'
