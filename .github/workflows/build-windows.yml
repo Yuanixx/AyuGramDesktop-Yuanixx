@@ -105,6 +105,30 @@ jobs:
         shell: bash
         run: echo "CACHE_KEY=$(sha256sum $TBUILD/$REPO_NAME/$PREPARE_PATH | awk '{ print $1 }')" >> $GITHUB_ENV
 
+      - name: Cap cl.exe at two child processes.
+        # cmake/options_win.cmake (the cmake_helpers submodule) passes bare /MP,
+        # so cl spawns one child per logical CPU. The probe measured five
+        # concurrent cl.exe on a box with a 18.9 GB commit limit (16 GB RAM
+        # plus a 2.9 GB pagefile), and the C3859 "unable to commit memory
+        # across file map" storm was exactly that: the PCH could not be
+        # committed. cmake --parallel never controlled this, because /MP comes
+        # from the compile options, not from MSBuild. /MP2 caps it at three.
+        shell: powershell
+        run: |
+          $p = "$env:TBUILD\$env:REPO_NAME\cmake\options_win.cmake"
+          $t = [System.IO.File]::ReadAllText($p)
+          $n = ([regex]::Matches($t, '/MP\s')).Count
+          $t = [regex]::Replace($t, '/MP\s', '/MP2 ')
+          [System.IO.File]::WriteAllText($p, $t)
+          "patched /MP occurrences: $n"
+          Select-String -Path $p -Pattern '/MP2' | ForEach-Object { $_.Line.Trim() }
+
+      - name: Report the commit limit.
+        shell: powershell
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "RAM={0}GB commitLimit={1}GB" -f [math]::Round($os.TotalVisibleMemorySize/1MB,1), [math]::Round($os.TotalVirtualMemorySize/1MB,1)
+
       - name: NuGet sources.
         run: |
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
@@ -287,12 +311,11 @@ jobs:
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
 
-          rem Three jobs, not four. The failure above happened while four
-          rem cl.exe processes each mapped the PCH and the box ran out of
-          rem commit charge (C3859 "Failed to create virtual memory for PCH",
-          rem then C1076 "internal heap limit reached") on the rcc blobs.
-          rem /Zm only raises the per-process heap ceiling, so the job count
-          rem is what has to come down.
+          rem cl.exe concurrency is capped at three by the /MP2 patch applied
+          rem above; this flag only decides how many projects MSBuild may run
+          rem side by side, and there are far fewer projects than cores.
+          rem /Zm raises the internal heap ceiling for the biggest translation
+          rem units, which is the second half of the C1076 failure.
           set CL=/Zm2000
           cmake --build ..\out --config %CMAKE_CONFIG% --parallel 3
 
