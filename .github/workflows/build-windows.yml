@@ -120,11 +120,11 @@ jobs:
         # limit while tray.cpp / mainwidget.cpp / apiwrap.cpp are in flight.
         # /MP1 leaves two, which the 18.9 GB limit can carry.
         #
-        # parallel-probe keeps the bare /MP: the probe script builds the
-        # dependencies with it (proven safe for that stage) and patches the
-        # application project itself afterwards, because it needs four
-        # compilers that each handle one file.
-        if: inputs.mode != 'parallel-probe'
+        # full and parallel-probe keep the bare /MP: the driver builds the
+        # dependencies with it (proven safe for that stage: 18 cl.exe, 6.91 GB
+        # commit peak) and patches the application project itself afterwards,
+        # because it needs a fixed number of compilers that each handle one file.
+        if: inputs.mode == 'probe'
         shell: powershell
         run: |
           $p = "$env:TBUILD\$env:REPO_NAME\cmake\options_win.cmake"
@@ -346,26 +346,36 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Telegram Desktop build.
+      - name: Parallel application build.
+        # Body (everything before window/section_widget.cpp) compiles on four
+        # workers; the tail 63 files compile one at a time. The tail is the
+        # region where the 4-way and 3-way runs died of C1060/C3859; the body
+        # survived four compilers in the probe run (4.84 GB commit peak, 10.9 GB
+        # lowest free commit, no memory errors).
+        #
+        # The driver patches the app vcxproj to one cl child per instance
+        # (/MP1 /FS), retries tracker-log collisions once alone, and finishes
+        # with the ordinary Build so the link consumes every object. It samples
+        # commit headroom itself and appends the legacy mem.log the report step
+        # below parses.
         if: inputs.mode == 'full'
+        env:
+          MEM_LOG: ${{ env.TBUILD }}\mem.log
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
+          set PY=%TBUILD%\ThirdParty\python\Scripts\python.exe
+          if not exist %PY% for /d %%d in ("C:\hostedtoolcache\windows\Python\3.*") do @if exist "%%~d\x64\python.exe" set PY=%%~d\x64\python.exe
+          "%PY%" %TBUILD%\%REPO_NAME%\ci\build\parallel_build.py
+          if errorlevel 1 exit /b 1
 
-          rem cl.exe compiles one file at a time because of the /MP1 patch
-          rem applied above. This flag only decides how many projects MSBuild
-          rem may run side by side, which matters for the small helper targets
-          rem and not for the application itself.
-          rem No /Zm: Microsoft's documentation for the option says current
-          rem compilers rarely need it and that it should be removed if C1060
-          rem "compiler is out of heap space" appears while it is set.
-
-          rem Sample commit headroom for the whole build. One compiler stays
-          rem inside the 18.9 GB limit; the samples record how much room is
-          rem left, in case a bigger translation unit ever shows up.
-          del /q %TBUILD%\mem.log 2>nul
-          start "" /b powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 300;$i++){ $o=Get-CimInstance Win32_OperatingSystem; $c=@(Get-Process cl -ErrorAction SilentlyContinue); $w=0; if($c.Count){$w=[math]::Round((($c|Measure-Object WorkingSet64 -Sum).Sum)/1GB,2)}; ('{0} cl={1} ws={2}GB commitFree={3}GB' -f (Get-Date -Format 'HH:mm:ss'), $c.Count, $w, [math]::Round($o.FreeVirtualMemory/1MB,1)) | Out-File -Append -Encoding ascii '%TBUILD%\mem.log'; Start-Sleep 60 }"
-
-          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 3
+      - name: Upload build report.
+        if: always() && inputs.mode == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-build-report
+          path: ${{ env.TBUILD }}\build-report\
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Diagnose disk on failure.
         if: failure()
