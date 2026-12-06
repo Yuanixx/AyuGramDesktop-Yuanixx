@@ -58,7 +58,16 @@ cp include/tlottie.h /usr/local/include/tlottie/tlottie.h
 cd "$WORK"
 rm -rf tlottie rustup cargo patches
 
-echo "=== [4/5] tg_owt / webrtc at AyuGram's pin (image version mismatches tgcalls) ==="
+echo "=== [4/6] pipewire 0.3.62 (also missing from image) ==="
+git clone -b 0.3.62 --depth=1 https://github.com/PipeWire/pipewire.git pipewire
+cd pipewire
+meson build --buildtype=plain -Dtests=disabled -Dexamples=disabled -Dspa-plugins=disabled -Dsession-managers=
+meson compile -C build
+meson install -C build
+cd "$WORK"
+rm -rf pipewire
+
+echo "=== [5/6] tg_owt / webrtc at AyuGram's pin (image version mismatches tgcalls) ==="
 git init tg_owt
 cd tg_owt
 git remote add origin https://github.com/desktop-app/tg_owt.git
@@ -71,6 +80,6 @@ cmake --install build
 cd "$WORK"
 rm -rf tg_owt
 
-echo "=== [5/5] configure + build app ==="
+echo "=== [6/6] configure + build app ==="
 cd "$REPO"
 exec bash Telegram/build/docker/centos_env/build.sh "$@"
