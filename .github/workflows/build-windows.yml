@@ -14,10 +14,17 @@ on:
         description: 'Git ref to build (empty = branch selected in the UI)'
         type: string
         default: ''
+      mode:
+        description: 'Configure only, probe compiler memory, or full build'
+        type: choice
+        options: [full, configure, probe]
+        default: full
 
+# Manual triggers are frequent while iterating; queue them instead of killing
+# whatever is already compiling.
 concurrency:
   group: windows-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -26,23 +33,53 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-2025
-    timeout-minutes: 300
+    timeout-minutes: 360
 
     env:
       UPLOAD_ARTIFACT: 'true'
       PREPARE_PATH: 'Telegram/build/prepare/prepare.py'
       CMAKE_CONFIG: ${{ inputs.configuration }}
+      MODE: ${{ inputs.mode }}
 
     defaults:
       run:
         shell: cmd
 
     steps:
-      - name: Prepare directories.
+      - name: Free runner disk space.
         run: |
-          mkdir %userprofile%\TBuild\Libraries
-          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
-          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          rem The image carries ~30 GB free out of a 150 GB volume and the rest
+          rem is a workstation toolchain this build never touches. Remove the
+          rem unused components measured on the runner: .NET SDKs 12.6 GB,
+          rem LLVM 2.4 GB, MongoDB 1.9 GB, MySQL 0.6 GB, SQL Server tools
+          rem 0.4 GB, R 0.2 GB, Selenium 0.1 GB, plus the MSI cache 6.2 GB.
+          rem Keep: VC tools, Windows Kits, hostedtoolcache (prepare.py needs
+          rem the Python there), chocolatey (ninja), Git, PowerShell, Strawberry.
+          rmdir /s /q "C:\Program Files\dotnet" 2>nul
+          rmdir /s /q "C:\Program Files\Android" 2>nul
+          rmdir /s /q "C:\Program Files\Google" 2>nul
+          rmdir /s /q "C:\Program Files\LLVM" 2>nul
+          rmdir /s /q "C:\Program Files (x86)\LLVM" 2>nul
+          rmdir /s /q "C:\Program Files\MongoDB" 2>nul
+          rmdir /s /q "C:\Program Files\MySQL" 2>nul
+          rmdir /s /q "C:\Program Files\Microsoft SQL Server" 2>nul
+          rmdir /s /q "C:\Program Files\R" 2>nul
+          rmdir /s /q "C:\SeleniumWebDrivers" 2>nul
+          rmdir /s /q "C:\Windows\Installer" 2>nul
+          rem Visual Studio installer payload cache: only used for repair or
+          rem uninstall of VC packages, never by cl.exe or MSBuild.
+          rmdir /s /q "C:\ProgramData\Package Cache" 2>nul
+          exit /b 0
+
+      - name: Prepare directories.
+        # GITHUB_WORKSPACE is D:\a\<repo>\<repo> on this image: the data volume
+        # has ~220 GB free while the system volume has ~30 GB. Anchoring TBUILD
+        # there keeps the 18 GB of object files and the 7.6 GB of Libraries off
+        # C: and removes the disk ceiling entirely. It also has to live inside
+        # the workspace: actions/checkout refuses any path outside it.
+        run: |
+          mkdir %GITHUB_WORKSPACE%\Libraries
+          echo TBUILD=%GITHUB_WORKSPACE%>>%GITHUB_ENV%
 
       - name: Get repository name.
         shell: bash
@@ -52,17 +89,51 @@ jobs:
         name: Native Tools Command Prompt.
         with:
           arch: x64
+          # The runner image exposes VS 18 (v145) as default. Pin the v143
+          # line: v145 drops Windows 7 support and its preprocessor rejects
+          # __has_include_next, which dav1d's MSVC stdatomic shim relies on.
+          toolset: 14.44
 
       - name: Clone.
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
           submodules: recursive
-          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+          path: ${{ env.REPO_NAME }}
 
       - name: Set up environment paths.
         shell: bash
         run: echo "CACHE_KEY=$(sha256sum $TBUILD/$REPO_NAME/$PREPARE_PATH | awk '{ print $1 }')" >> $GITHUB_ENV
+
+      - name: Cap cl.exe at one child process.
+        # cmake/options_win.cmake (the cmake_helpers submodule) passes bare /MP,
+        # so cl spawns one child per logical CPU. The probe measured five
+        # concurrent cl.exe on a box with a 18.9 GB commit limit (16 GB RAM
+        # plus a 2.9 GB pagefile), and the C3859 "unable to commit memory
+        # across file map" storm was exactly that: the PCH could not be
+        # committed. cmake --parallel never controlled this, because /MP comes
+        # from the compile options, not from MSBuild.
+        #
+        # /MP2 stopped the C3859 storm but left four TUs dying of C1060
+        # "compiler is out of heap space" deep inside <memory> and
+        # <type_traits>: three concurrent compilers still overrun the commit
+        # limit while tray.cpp / mainwidget.cpp / apiwrap.cpp are in flight.
+        # /MP1 leaves two, which the 18.9 GB limit can carry.
+        shell: powershell
+        run: |
+          $p = "$env:TBUILD\$env:REPO_NAME\cmake\options_win.cmake"
+          $t = [System.IO.File]::ReadAllText($p)
+          $n = ([regex]::Matches($t, '/MP\s')).Count
+          $t = [regex]::Replace($t, '/MP\s', '/MP1 ')
+          [System.IO.File]::WriteAllText($p, $t)
+          "patched /MP occurrences: $n"
+          Select-String -Path $p -Pattern '/MP1' | ForEach-Object { $_.Line.Trim() }
+
+      - name: Report the commit limit.
+        shell: powershell
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "RAM={0}GB commitLimit={1}GB" -f [math]::Round($os.TotalVisibleMemorySize/1MB,1), [math]::Round($os.TotalVirtualMemorySize/1MB,1)
 
       - name: NuGet sources.
         run: |
@@ -71,24 +142,81 @@ jobs:
 
       - name: ThirdParty cache.
         id: cache-third-party
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
-          key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-third-party
-          restore-keys: ${{ runner.OS }}-third-party-
+          # The "-d" suffix is not cosmetic: a venv is not relocatable, and the
+          # cached one was created under C:\Users\runneradmin\TBuild. Restoring
+          # it into D:\TBuild would leave python.exe present but unusable, and
+          # the bootstrap step below would skip it. New key, one clean rebuild.
+          key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-third-party-d
+          restore-keys: ${{ runner.OS }}-third-party-d-
+
+      - name: ThirdParty python.
+        # prepare.py creates this venv, and it only runs when the Libraries
+        # cache misses. CMakeLists.txt:42 assigns Python3_EXECUTABLE with a
+        # plain set(), which shadows any -D from the command line, so the venv
+        # has to physically exist at ThirdParty\python\Scripts\python.exe.
+        id: thirdparty-python
+        run: |
+          if not exist %TBUILD%\ThirdParty mkdir %TBUILD%\ThirdParty
+          if exist %TBUILD%\ThirdParty\python\Scripts\python.exe exit /b 0
+          set PY_BOOTSTRAP=
+          for /d %%d in ("C:\hostedtoolcache\windows\Python\3.*") do if exist "%%~d\x64\python.exe" set PY_BOOTSTRAP=%%~d\x64\python.exe
+          if not defined PY_BOOTSTRAP exit /b 1
+          echo Bootstrapping venv from %PY_BOOTSTRAP%
+          "%PY_BOOTSTRAP%" -m venv %TBUILD%\ThirdParty\python || exit /b 1
+          "%TBUILD%\ThirdParty\python\Scripts\python.exe" -m pip install --disable-pip-version-check --no-warn-script-location pywin32 six meson || exit /b 1
+          "%TBUILD%\ThirdParty\python\Scripts\python.exe" -c "import win32api, six" || exit /b 1
+
+      - name: Save ThirdParty cache.
+        # Saved before the compiler stage for the same reason as Libraries.
+        # Gated on the bootstrap step so a half-built venv never gets written
+        # under an immutable cache key.
+        if: always() && steps.cache-third-party.outputs.cache-hit != 'true' && steps.thirdparty-python.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
 
       - name: Libraries cache.
         id: cache-libs
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\Libraries
-          key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-libs
-          restore-keys: ${{ runner.OS }}-libs-
+          # The pruned tree saved below is ~5.7 GB and holds everything the
+          # application build needs. A repository may only keep 10 GB of
+          # caches, so the raw 21 GB Libraries can never be stored, while
+          # this pruned form can.
+          key: ${{ runner.OS }}-${{ env.CACHE_KEY }}-libs-pruned
+
+      - name: Report the Libraries cache decision.
+        # The restore step cannot be inspected until the job is over, and a
+        # miss costs two hours of dependency work. Print what the lookup
+        # actually returned so a miss is explained by the log, not guessed.
+        env:
+          LIBS_KEY: ${{ steps.cache-libs.outputs.cache-primary-key }}
+          LIBS_HIT: ${{ steps.cache-libs.outputs.cache-hit }}
+        run: |
+          echo requested key: %LIBS_KEY%
+          echo cache-hit: [%LIBS_HIT%]
+
+      - name: Point gyp at the active Visual Studio.
+        run: |
+          if "%VSINSTALLDIR%"=="" exit /b 1
+          echo GYP_MSVS_OVERRIDE_PATH=%VSINSTALLDIR%>>%GITHUB_ENV%
+          echo gyp will use %VSINSTALLDIR%
 
       - name: Libraries.
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         env:
-          GYP_MSVS_OVERRIDE_PATH: 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\'
+          # gyp still needs a VS version name; v143 projects are emitted so the
+          # pinned 14.44 toolset keeps being used.
           GYP_MSVS_VERSION: 2022
+          # breakpad/stackwalk are only needed when crash reporting is on. The
+          # runner image ships no ATL, so dump_syms cannot build at all.
+          PREPARE_SKIP: 'breakpad,stackwalk'
         run: |
           cd %TBUILD%
           %REPO_NAME%\Telegram\build\prepare\win.bat silent
@@ -96,15 +224,32 @@ jobs:
       - name: Free up some disk space.
         run: |
           cd %TBUILD%
+          rem Qt is built into Libraries\win64\qt_5.15.19 and installed into
+          rem Qt-5.15.19. The application only ever references the install
+          rem tree (CMakeCache: Qt5_DIR=...\Qt-5.15.19\lib\cmake\Qt5), so the
+          rem 7.9 GB build tree is dead weight from here on.
+          rmdir /s /q Libraries\win64\qt_5.15.19 2>nul
           del /S Libraries\*.pdb
           del /S Libraries\*.pch
           del /S Libraries\*.obj
 
+      - name: Save pruned Libraries cache.
+        # Runs before the app build on purpose: if the compiler stage fails we
+        # still keep the two hours of dependency work for the next attempt.
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        # Cache keys are immutable, so a key that already exists makes the
+        # reservation fail. That must never take down two hours of build work.
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\Libraries
+          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+
       - name: Report disk.
         run: |
-          powershell -Command "Get-PSDrive C | ForEach-Object { 'C: free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }"
+          powershell -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB' }"
 
-      - name: Telegram Desktop build.
+      - name: Configure.
         env:
           API_ID: ${{ secrets.TDESKTOP_API_ID }}
           API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
@@ -119,10 +264,82 @@ jobs:
           -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          if errorlevel 1 exit /b 1
 
-          cmake --build ..\out --config %CMAKE_CONFIG% --parallel
+          if /i "%MODE%"=="configure" echo Configure succeeded. MODE=configure, skipping the compiler stage.
+
+      - name: Probe the compiler memory ceiling.
+        # One job at a time, nine minutes, sampled every minute. Answers the
+        # question the last failure left open: does a *single* cl.exe fail to
+        # map the precompiled header, or only several of them together? The
+        # size of the .pch and the commit headroom decide the next move.
+        if: inputs.mode == 'probe'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = "$env:TBUILD\$env:REPO_NAME\out"
+          $log = "$env:TBUILD\probe-build.log"
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          "RAM={0}GB commitLimit={1}GB commitFree={2}GB" -f `
+            [math]::Round($os.TotalVisibleMemorySize/1MB,1), `
+            [math]::Round($os.TotalVirtualMemorySize/1MB,1), `
+            [math]::Round($os.FreeVirtualMemory/1MB,1)
+          Get-CimInstance Win32_PageFileUsage | ForEach-Object {
+            "pagefile {0} allocated={1}GB peak={2}GB" -f $_.Name, [math]::Round($_.AllocatedBaseSize/1024,1), [math]::Round($_.PeakUsage/1024,1)
+          }
+
+          $p = Start-Process -FilePath 'cmd.exe' `
+            -ArgumentList '/c', "cmake --build ..\out --config $env:CMAKE_CONFIG --parallel 1 > `"$log`" 2>&1" `
+            -WorkingDirectory "$env:TBUILD\$env:REPO_NAME\Telegram" -PassThru -WindowStyle Hidden
+
+          for ($i = 1; $i -le 9; $i++) {
+            Start-Sleep -Seconds 60
+            $p.Refresh()
+            $cl = @(Get-Process cl -ErrorAction SilentlyContinue)
+            $ws = 0
+            if ($cl.Count -gt 0) { $ws = [math]::Round((($cl | Measure-Object WorkingSet64 -Sum).Sum)/1GB,2) }
+            $o = Get-CimInstance Win32_OperatingSystem
+            "t+{0}min cl={1} workingSet={2}GB commitFree={3}GB" -f $i, $cl.Count, $ws, [math]::Round($o.FreeVirtualMemory/1MB,1)
+            if ($p.HasExited) { "build exited early with code $($p.ExitCode)"; break }
+          }
+
+          Get-ChildItem -Path $out -Recurse -Include *.pch -ErrorAction SilentlyContinue |
+            ForEach-Object { "pch {0}GB {1}" -f [math]::Round($_.Length/1GB,2), $_.FullName }
+          "--- first compiler errors seen ---"
+          if (Test-Path $log) {
+            Select-String -Path $log -Pattern 'error C\d+' | Select-Object -First 4 | ForEach-Object { $_.Line }
+          }
+          Get-Process cl,MSBuild -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - name: Telegram Desktop build.
+        if: inputs.mode == 'full'
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
+
+          rem cl.exe compiles one file at a time because of the /MP1 patch
+          rem applied above. This flag only decides how many projects MSBuild
+          rem may run side by side, which matters for the small helper targets
+          rem and not for the application itself.
+          rem No /Zm: Microsoft's documentation for the option says current
+          rem compilers rarely need it and that it should be removed if C1060
+          rem "compiler is out of heap space" appears while it is set.
+
+          rem Sample commit headroom for the whole build. One compiler stays
+          rem inside the 18.9 GB limit; the samples record how much room is
+          rem left, in case a bigger translation unit ever shows up.
+          del /q %TBUILD%\mem.log 2>nul
+          start "" /b powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 300;$i++){ $o=Get-CimInstance Win32_OperatingSystem; $c=@(Get-Process cl -ErrorAction SilentlyContinue); $w=0; if($c.Count){$w=[math]::Round((($c|Measure-Object WorkingSet64 -Sum).Sum)/1GB,2)}; ('{0} cl={1} ws={2}GB commitFree={3}GB' -f (Get-Date -Format 'HH:mm:ss'), $c.Count, $w, [math]::Round($o.FreeVirtualMemory/1MB,1)) | Out-File -Append -Encoding ascii '%TBUILD%\mem.log'; Start-Sleep 60 }"
+
+          cmake --build ..\out --config %CMAKE_CONFIG% --parallel 3
+
+      - name: Diagnose disk on failure.
+        if: failure()
+        run: |
+          powershell -NoProfile -Command "Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name + ': free ' + [math]::Round($_.Free/1GB,1) + ' GB / used ' + [math]::Round($_.Used/1GB,1) + ' GB' }; foreach ($p in @('%TBUILD%\Libraries','%TBUILD%\%REPO_NAME%\out','%TEMP%')) { if (Test-Path $p) { $s = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; $p + ' = ' + [math]::Round($s/1GB,1) + ' GB' } }; if (Test-Path '%TBUILD%\mem.log') { '--- commit samples ---'; Get-Content '%TBUILD%\mem.log' -Tail 12 }"
 
       - name: Move artifact.
+        if: inputs.mode == 'full'
         run: |
           set OUT=%TBUILD%\%REPO_NAME%\out\%CMAKE_CONFIG%
           mkdir artifact
@@ -130,10 +347,35 @@ jobs:
           if exist %OUT%\Updater.exe move %OUT%\Updater.exe artifact\
 
       - name: Upload artifact.
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.mode == 'full' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: AyuGram-windows-x64-${{ env.CMAKE_CONFIG }}
           path: artifact\
           if-no-files-found: error
           retention-days: 14
+
+      - name: Report peak commit usage.
+        # The samples used to be printed only on failure, so the first
+        # successful build left no record of how close the single compiler
+        # came to the 18.9 GB commit limit. Summarise them on every full
+        # build, after the upload so a problem here cannot mask the artifact.
+        if: always() && inputs.mode == 'full'
+        # Diagnostic only; it must never turn a build that produced an
+        # artifact into a failed run.
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $log = "$env:TBUILD\mem.log"
+          if (-not (Test-Path $log)) { "no memory samples were written"; exit 0 }
+          $rows = @(foreach ($l in Get-Content $log) {
+            if ($l -match '^(\S+) cl=(\d+) ws=([\d.]+)GB commitFree=([\d.]+)GB\r?$') {
+              [pscustomobject]@{ Time = $Matches[1]; Cl = [int]$Matches[2]; Ws = [double]$Matches[3]; Free = [double]$Matches[4] }
+            }
+          })
+          if ($rows.Count -eq 0) { "no usable samples in $log"; exit 0 }
+          "samples: $($rows.Count)"
+          $low = $rows | Sort-Object Free | Select-Object -First 1
+          "lowest commit headroom: $($low.Free) GB at $($low.Time), compiler processes: $($low.Cl), working set: $($low.Ws) GB"
+          "most compiler processes seen: $(($rows | Measure-Object Cl -Maximum).Maximum)"
+          "largest compiler working set: $(($rows | Measure-Object Ws -Maximum).Maximum) GB"

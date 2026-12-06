@@ -270,6 +270,8 @@ def filterByPlatform(commands):
     return [result, dependencies, version]
 
 def stage(name, commands, location = 'Libraries'):
+    if name in [s for s in os.environ.get('PREPARE_SKIP', '').split(',') if s]:
+        return
     if location == 'Libraries':
         directory = libsDir
     elif location == 'ThirdParty':
@@ -478,6 +480,7 @@ win:
     bash -c "pacman-key --init; pacman-key --populate"
     bash -c "pacman -Syy --noconfirm --disable-download-timeout"
     bash -c "pacman -S --noconfirm --needed --disable-download-timeout make diffutils gperf nasm perl pkgconf"
+    bash -c "pacman -S --noconfirm --needed --disable-download-timeout mingw-w64-x86_64-gperf"
 """, 'ThirdParty')
 
 stage('python', """
