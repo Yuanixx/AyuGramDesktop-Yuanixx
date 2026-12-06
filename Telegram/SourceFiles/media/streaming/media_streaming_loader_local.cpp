@@ -59,6 +59,10 @@ void LoaderLocal::load(int64 offset) {
 	});
 }
 
+void LoaderLocal::loadUrgent(int64 offset) {
+	load(offset);
+}
+
 void LoaderLocal::fail() {
 	crl::on_main(this, [=] {
 		_parts.fire({ LoadedPart::kFailedOffset });

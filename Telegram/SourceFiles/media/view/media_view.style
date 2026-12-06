@@ -425,6 +425,23 @@ mediaviewSpeedButton: MediaSpeedButton(mediaPlayerSpeedButton) {
 	menuPosition: point(-2px, 31px);
 }
 
+mediaviewABLoopButton: RoundButton(defaultActiveButton) {
+	textFg: mediaviewPlaybackIconFg;
+	textFgOver: mediaviewPlaybackIconFgOver;
+	textBg: transparent;
+	textBgOver: transparent;
+	width: -12px;
+	height: 22px;
+	radius: 11px;
+	textTop: 3px;
+	style: TextStyle(defaultTextStyle) {
+		font: font(10px semibold);
+	}
+	ripple: RippleAnimation(defaultRippleAnimation) {
+		color: mediaviewPlaybackIconRipple;
+	}
+}
+
 themePreviewSize: size(903px, 584px);
 themePreviewBg: windowBg;
 themePreviewOverlayOpacity: 0.8;

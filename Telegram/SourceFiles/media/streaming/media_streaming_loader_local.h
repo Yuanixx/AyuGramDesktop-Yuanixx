@@ -24,6 +24,7 @@ public:
 	[[nodiscard]] int64 size() const override;
 
 	void load(int64 offset) override;
+	void loadUrgent(int64 offset) override;
 	void cancel(int64 offset) override;
 	void resetPriorities() override;
 	void setPriority(int priority) override;

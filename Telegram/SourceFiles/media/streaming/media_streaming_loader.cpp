@@ -41,6 +41,19 @@ bool PriorityQueue::add(int64 value) {
 	return false;
 }
 
+bool PriorityQueue::addAtTop(int64 value) {
+	const auto i = ranges::find(_data, value, &Entry::value);
+	if (i == end(_data)) {
+		_data.insert({ value, std::numeric_limits<int>::max() });
+		return true;
+	} else if (i->priority != std::numeric_limits<int>::max()) {
+		_data.erase(i);
+		_data.insert({ value, std::numeric_limits<int>::max() });
+		return true;
+	}
+	return false;
+}
+
 bool PriorityQueue::remove(int64 value) {
 	const auto i = ranges::find(_data, value, &Entry::value);
 	if (i == end(_data)) {

@@ -249,7 +249,16 @@ void Document::handleError(Error &&error) {
 		if (error == Error::NotStreamable) {
 			_document->setNotSupportsStreaming();
 		} else if (error == Error::OpenFailed) {
-			_document->setInappPlaybackFailed();
+			const auto media = _document->activeMediaView();
+			const auto loaded = (media != nullptr) && media->loaded();
+			if (_document->supportsStreaming() || loaded) {
+				_document->setInappPlaybackFailed();
+			} else {
+				// An optimistic remote open of a document without the
+				// streaming flag failed: fall back to a full download
+				// and keep local in-app playback available afterwards.
+				_document->setNotSupportsStreaming();
+			}
 		}
 	} else if (_photo) {
 		if (error == Error::NotStreamable || error == Error::OpenFailed) {

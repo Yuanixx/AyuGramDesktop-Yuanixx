@@ -60,6 +60,24 @@ void LoaderMtproto::load(int64 offset) {
 	});
 }
 
+void LoaderMtproto::loadUrgent(int64 offset) {
+	crl::on_main(this, [=] {
+		if (_downloader) {
+			auto bytes = _downloader->readLoadedPart(offset);
+			if (!bytes.isEmpty()) {
+				cancelForOffset(offset);
+				_parts.fire({ offset, std::move(bytes) });
+				return;
+			}
+		}
+		if (haveSentRequestForOffset(offset)) {
+			return;
+		} else if (_requested.addAtTop(offset)) {
+			addToQueueWithPriority();
+		}
+	});
+}
+
 void LoaderMtproto::addToQueueWithPriority() {
 	addToQueue(_priority);
 }

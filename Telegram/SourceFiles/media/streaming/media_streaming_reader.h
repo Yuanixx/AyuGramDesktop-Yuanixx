@@ -46,6 +46,7 @@ public:
 		Storage::Cache::Database *cache = nullptr);
 
 	void setLoaderPriority(int priority);
+	void setLoadingUrgent(bool urgent);
 
 	// Any thread.
 	[[nodiscard]] int64 size() const;
@@ -250,6 +251,8 @@ private:
 	std::atomic<crl::semaphore*> _sleeping = nullptr;
 	std::atomic<bool> _stopStreamingAsync = false;
 	PriorityQueue _loadingOffsets;
+	bool _loadingUrgent = false;
+	bool _opened = false;
 
 	Slices _slices;
 
