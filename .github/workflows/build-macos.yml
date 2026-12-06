@@ -78,7 +78,7 @@ jobs:
       - name: Install build dependencies
         shell: bash
         run: |
-          brew install meson ninja yasm pkg-config autoconf automake libtool cmake python@3.12 || true
+          brew install meson ninja nasm yasm pkg-config autoconf automake libtool cmake python@3.12 || true
 
       - name: Prepare libraries (both arches)
         shell: bash
