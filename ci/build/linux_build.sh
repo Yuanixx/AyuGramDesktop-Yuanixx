@@ -58,6 +58,19 @@ cp include/tlottie.h /usr/local/include/tlottie/tlottie.h
 cd "$WORK"
 rm -rf tlottie rustup cargo patches
 
-echo "=== [4/4] configure + build app ==="
+echo "=== [4/5] tg_owt / webrtc at AyuGram's pin (image version mismatches tgcalls) ==="
+git init tg_owt
+cd tg_owt
+git remote add origin https://github.com/desktop-app/tg_owt.git
+git fetch --depth=1 origin 5c5c71258777d0196dbb3a09cc37d2f56ead28ab
+git reset --hard FETCH_HEAD
+git submodule update --init --recursive --depth=1
+cmake -B build . -DTG_OWT_DLOPEN_PIPEWIRE=ON
+cmake --build build -j"$NPROC"
+cmake --install build
+cd "$WORK"
+rm -rf tg_owt
+
+echo "=== [5/5] configure + build app ==="
 cd "$REPO"
 exec bash Telegram/build/docker/centos_env/build.sh "$@"
