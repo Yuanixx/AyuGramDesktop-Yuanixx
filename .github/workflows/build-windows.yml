@@ -317,15 +317,17 @@ jobs:
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
 
-          rem cl.exe concurrency is capped at two by the /MP1 patch applied
-          rem above; this flag only decides how many projects MSBuild may run
-          rem side by side, and there are far fewer projects than cores.
-          rem /Zm raises the internal heap ceiling of a single compiler.
-          set CL=/Zm2000
+          rem cl.exe compiles one file at a time because of the /MP1 patch
+          rem applied above. This flag only decides how many projects MSBuild
+          rem may run side by side, which matters for the small helper targets
+          rem and not for the application itself.
+          rem No /Zm: Microsoft's documentation for the option says current
+          rem compilers rarely need it and that it should be removed if C1060
+          rem "compiler is out of heap space" appears while it is set.
 
-          rem Sample commit headroom for the whole build. Two compilers should
-          rem stay far inside 18.9 GB; if C1060 comes back, the log has to show
-          rem how close to the wall it actually got instead of another guess.
+          rem Sample commit headroom for the whole build. One compiler stays
+          rem inside the 18.9 GB limit; the samples record how much room is
+          rem left, in case a bigger translation unit ever shows up.
           del /q %TBUILD%\mem.log 2>nul
           start "" /b powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 300;$i++){ $o=Get-CimInstance Win32_OperatingSystem; $c=@(Get-Process cl -ErrorAction SilentlyContinue); $w=0; if($c.Count){$w=[math]::Round((($c|Measure-Object WorkingSet64 -Sum).Sum)/1GB,2)}; ('{0} cl={1} ws={2}GB commitFree={3}GB' -f (Get-Date -Format 'HH:mm:ss'), $c.Count, $w, [math]::Round($o.FreeVirtualMemory/1MB,1)) | Out-File -Append -Encoding ascii '%TBUILD%\mem.log'; Start-Sleep 60 }"
 
@@ -352,3 +354,25 @@ jobs:
           path: artifact\
           if-no-files-found: error
           retention-days: 14
+
+      - name: Report peak commit usage.
+        # The samples used to be printed only on failure, so the first
+        # successful build left no record of how close the single compiler
+        # came to the 18.9 GB commit limit. Summarise them on every full
+        # build, after the upload so a problem here cannot mask the artifact.
+        if: always() && inputs.mode == 'full'
+        shell: powershell
+        run: |
+          $log = "$env:TBUILD\mem.log"
+          if (-not (Test-Path $log)) { "no memory samples were written"; exit 0 }
+          $rows = @(foreach ($l in Get-Content $log) {
+            if ($l -match '^(\S+) cl=(\d+) ws=([\d.]+)GB commitFree=([\d.]+)GB\r?$') {
+              [pscustomobject]@{ Time = $Matches[1]; Cl = [int]$Matches[2]; Ws = [double]$Matches[3]; Free = [double]$Matches[4] }
+            }
+          })
+          if ($rows.Count -eq 0) { "no usable samples in $log"; exit 0 }
+          "samples: $($rows.Count)"
+          $low = $rows | Sort-Object Free | Select-Object -First 1
+          "lowest commit headroom: $($low.Free) GB at $($low.Time), compiler processes: $($low.Cl), working set: $($low.Ws) GB"
+          "most compiler processes seen: $(($rows | Measure-Object Cl -Maximum).Maximum)"
+          "largest compiler working set: $(($rows | Measure-Object Ws -Maximum).Maximum) GB"
