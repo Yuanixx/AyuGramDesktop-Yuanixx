@@ -361,6 +361,9 @@ jobs:
         # came to the 18.9 GB commit limit. Summarise them on every full
         # build, after the upload so a problem here cannot mask the artifact.
         if: always() && inputs.mode == 'full'
+        # Diagnostic only; it must never turn a build that produced an
+        # artifact into a failed run.
+        continue-on-error: true
         shell: powershell
         run: |
           $log = "$env:TBUILD\mem.log"
