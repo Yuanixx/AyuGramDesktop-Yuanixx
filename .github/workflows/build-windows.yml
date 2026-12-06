@@ -15,9 +15,9 @@ on:
         type: string
         default: ''
       mode:
-        description: 'Configure only, probe compiler memory, or full build'
+        description: 'Configure only, probe compiler memory, parallel compile probe, or full build'
         type: choice
-        options: [full, configure, probe]
+        options: [full, configure, probe, parallel-probe]
         default: full
 
 # Manual triggers are frequent while iterating; queue them instead of killing
@@ -119,6 +119,12 @@ jobs:
         # <type_traits>: three concurrent compilers still overrun the commit
         # limit while tray.cpp / mainwidget.cpp / apiwrap.cpp are in flight.
         # /MP1 leaves two, which the 18.9 GB limit can carry.
+        #
+        # parallel-probe keeps the bare /MP: the probe script builds the
+        # dependencies with it (proven safe for that stage) and patches the
+        # application project itself afterwards, because it needs four
+        # compilers that each handle one file.
+        if: inputs.mode != 'parallel-probe'
         shell: powershell
         run: |
           $p = "$env:TBUILD\$env:REPO_NAME\cmake\options_win.cmake"
@@ -311,6 +317,34 @@ jobs:
             Select-String -Path $log -Pattern 'error C\d+' | Select-Object -First 4 | ForEach-Object { $_.Line }
           }
           Get-Process cl,MSBuild -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - name: Parallel compile probe.
+        # Several MSBuild instances, each compiling a slice of Telegram.vcxproj
+        # by file (/p:SelectedFiles: one cl.exe per instance, the precompiled
+        # header is rebuilt by whichever instance finds it out of date), in
+        # place of one instance with /MP1. One run answers what the speed-up
+        # plan has to know: the real gain at 4, 2 and 1 compilers on a
+        # stratified sample of the body; whether the four heaviest files fit in
+        # memory together; whether the tail (window/section_widget.cpp .. end,
+        # where 4-wide died) compiles at one compiler; and whether the tracker
+        # logs stay consistent when four instances write them (a re-run must
+        # compile nothing). ~1 hour: 19 min dependencies + ~30 min probing.
+        if: inputs.mode == 'parallel-probe'
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
+          set PY=%TBUILD%\ThirdParty\python\Scripts\python.exe
+          if not exist %PY% for /d %%d in ("C:\hostedtoolcache\windows\Python\3.*") do @if exist "%%~d\x64\python.exe" set PY=%%~d\x64\python.exe
+          "%PY%" %TBUILD%\%REPO_NAME%\ci\probe\probe_parallel_compile.py
+          if errorlevel 1 exit /b 1
+
+      - name: Upload probe report.
+        if: always() && inputs.mode == 'parallel-probe'
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-probe-report
+          path: ${{ env.TBUILD }}\probe\
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Telegram Desktop build.
         if: inputs.mode == 'full'
