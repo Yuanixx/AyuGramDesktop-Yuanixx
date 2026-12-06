@@ -3,19 +3,29 @@
 
 Mechanism (Microsoft.CppBuild.targets, target SelectClCompile): passing
 /p:SelectedFiles="a;b;c" makes MSBuild compile exactly those ClCompile items
-(matched by Identity, i.e. the Include string written in the vcxproj) plus the
-precompiled-header item, which is always added and only rebuilt when out of date.
-Four such invocations in parallel give four compilers; the normal build with /MP1
-gives one.
+(matched by Identity, i.e. the Include string written in the vcxproj). The selected
+items keep their own metadata. Three properties shape it:
+  /p:SelectedFilesBuildPCH=false  the PCH item is not added to the list, so a worker
+                                  never rebuilds it (otherwise one instance failing to
+                                  save its tracker log makes the others rebuild it at once).
+  an empty selection is a full compile: the list is only replaced when something was
+                                  selected (line 202), so SelectedFiles is never used to
+                                  skip compilation.
+  the link takes its objects from the ClCompile items of the same build, so the
+                                  final step cannot be a SelectedFiles build; it is the
+                                  ordinary Build, which skips all files through the
+                                  tracker logs the workers wrote.
+Four SelectedFiles invocations in parallel give four compilers; the normal build
+with /MP1 gives one.
 
 Phases (PROBE_PHASES, comma separated):
   deps    build every ProjectReference of Telegram.vcxproj with bare /MP (the main
-          project stays untouched), then run the main project once with
-          SelectedFiles=__probe_none__ so its own custom steps (MIDL, update keys,
-          ...) run without compiling anything; finally patch /MP -> /MP1 in the
-          vcxproj so each compiler handles one file at a time.
+          project stays untouched), then run the main project's CustomBuild target
+          alone (qrc rules, CMakeLists.txt); finally patch the vcxproj so each
+          compiler handles one file: <MultiProcessorCompilation>true -> false and
+          /MP1 /FS in the ClCompile definition (/MP text -> /MP1 /FS when present).
   pch     delete the PCH and compile one file: the PCH must be rebuilt first, and
-          the next invocation must not rebuild it.
+          a worker must then be able to use it without rebuilding it.
   single  one file alone (per-invocation overhead, SelectedFiles matching).
   batch   a small batch on one worker (serial baseline measured by the driver).
   body4   stratified sample of the body (everything before window/section_widget.cpp),
@@ -23,8 +33,10 @@ Phases (PROBE_PHASES, comma separated):
   body2   another sample, 2 workers.
   body1   another sample, 1 worker.
   stress4 the four heaviest body files, one per worker (peak memory).
-  tail1   the whole tail (window/section_widget.cpp .. end) on one worker.
-  noop    re-run the "batch" files: MSBuild must compile nothing (tlog integrity).
+  tail1   the heaviest tail files (window/section_widget.cpp .. end) on one worker.
+  state   every compiled file has an object and a record in CL.command.1.tlog.
+  final   the ordinary Build without SelectedFiles: nothing may be compiled, and
+          the link must consume every object (skipped unless everything was compiled).
 
 Report: $PROBE_OUT/report.json, report.md, logs/. Serial reference times come from
 per_file_compile_times.csv next to this script (the /MP1 build of 2026-12-05).
@@ -260,7 +272,8 @@ class Runner:
     def run(self, args, cwd, log_name):
         """Run msbuild through a response file; return (rc, wall, [(t_rel, line), ...])."""
         rsp = self.out / f"{log_name}.rsp"
-        rsp.write_text("\n".join(args) + "\n", encoding="utf-8")
+        project_arg = f'"{self.p.path}"' if " " in str(self.p.path) else str(self.p.path)
+        rsp.write_text("\n".join([project_arg] + args) + "\n", encoding="utf-8")
         log_path = self.out / f"{log_name}.log"
         lines, buf = [], b""
         t0 = time.monotonic()
@@ -281,7 +294,19 @@ class Runner:
             rc = proc.wait()
         return rc, time.monotonic() - t0, lines
 
-    def compile(self, files, tag, wid):
+    def compile(self, files, tag, wid, worker=True):
+        """Compile exactly `files` through SelectedFiles.
+        worker=True (production body/tail instances): SelectedFilesBuildPCH=false, so this
+                     instance never rebuilds the PCH. Without it, one instance failing to
+                     save its tracker log (MSB6003, two instances finishing in the same
+                     instant) leaves the PCH record damaged and the other instances all
+                     rebuild the PCH at once (C1083).
+        worker=False: build the PCH in this instance (phase pch).
+        Tracking stays on unless PROBE_TRACKING=0: the final step is the ordinary Build
+        without SelectedFiles, and it skips the 1074 files only because the tracker logs
+        record them (the link takes its objects from the ClCompile items of that build,
+        so a SelectedFiles build can never be the final step). A lost tlog entry costs
+        one recompiled file there, nothing worse."""
         with self.lock:
             self.counter += 1
             n = self.counter
@@ -290,6 +315,10 @@ class Runner:
                 "/p:BuildProjectReferences=false",
                 "/t:MakeDirsForCl;ClCompile",  # ClCompile alone does not create the object directories
                 '/p:SelectedFiles="%s"' % ";".join(files)]
+        if worker and not TRACKING:
+            args.append("/p:TrackFileAccess=false")
+        if worker:
+            args.append("/p:SelectedFilesBuildPCH=false")
         rc, wall, lines = self.run(args, self.p.dir, f"cl-{tag}-w{wid}-{n:04d}")
         seen, errors = [], []
         for t, text in lines:
@@ -300,13 +329,20 @@ class Runner:
             e = ERR_RE.search(text)
             if e:
                 errors.append((e.group(1), e.group(2).strip()[:160]))
+        # The PCH item is compiled by whichever invocation finds it out of date; it
+        # is not one of the requested files, so keep its time apart.
+        pch_seen = [s for s in seen if s[0].startswith("cmake_pch")]
+        seen = [s for s in seen if not s[0].startswith("cmake_pch")]
         durations = []
         for i, (name, t) in enumerate(seen):
             end = seen[i + 1][1] if i + 1 < len(seen) else wall
             durations.append({"file": name, "start": round(t, 2), "seconds": round(end - t, 2)})
         inv = {"tag": tag, "worker": wid, "requested": len(files), "seen": len(seen), "rc": rc, "wall": round(wall, 2),
+               "batch": list(files),
                "first_file_after": round(seen[0][1], 2) if seen else None,
                "tail_after_last_file": round(wall - seen[-1][1], 2) if seen else None,
+               "pch_compiled": bool(pch_seen),
+               "pch_seconds": round((seen[0][1] if seen else wall) - pch_seen[0][1], 2) if pch_seen else None,
                "files": durations, "errors": [{"code": c, "msg": m} for c, m in errors],
                "memory_errors": sorted({c for c, _ in errors if c in MEMORY_ERRORS})}
         with self.lock:
@@ -314,7 +350,20 @@ class Runner:
         return inv
 
 
-def run_pool(runner, files, workers, batch, tag):
+RETRY_ERRORS = {"MSB6003", "MSB6006", "MSB3401", "MSB3402"}  # tracker / tlog collisions between instances
+STAGGER = env_float("PROBE_STAGGER", 3.0)  # seconds between the first launch of each worker
+TRACKING = env_int("PROBE_TRACKING", 1) == 1  # workers write tracker logs (see Runner.compile)
+
+
+def needs_retry(inv):
+    if inv["rc"] == 0:
+        return False
+    if inv["memory_errors"]:
+        return True
+    return any(e["code"] in RETRY_ERRORS or "tlog" in e["msg"].lower() for e in inv["errors"])
+
+
+def run_pool(runner, files, workers, batch, tag, retry=True):
     chunks = [files[i:i + batch] for i in range(0, len(files), batch)]
     q = queue.Queue()
     for c in chunks:
@@ -323,6 +372,10 @@ def run_pool(runner, files, workers, batch, tag):
     t0 = time.monotonic()
 
     def worker(wid):
+        # Every MSBuild instance rewrites <project>.lastbuildstate when it starts
+        # (InitializeBuildStatus); instances launched in the same instant can collide on it.
+        if wid and STAGGER > 0:
+            time.sleep(wid * STAGGER)
         while True:
             try:
                 chunk = q.get_nowait()
@@ -337,23 +390,33 @@ def run_pool(runner, files, workers, batch, tag):
         t.start()
     for t in threads:
         t.join()
+    # Instances that hit each other (tracker log write, memory) get their batch once more, alone.
+    if retry:
+        for inv in [i for i in invs if needs_retry(i)]:
+            log(f"  retry {len(inv['batch'])} files after {sorted({e['code'] for e in inv['errors']})}")
+            inv2 = runner.compile(inv["batch"], tag + "-retry", 0)
+            inv2["retries"] = True
+            with lock:
+                invs.append(inv2)
     return invs, time.monotonic() - t0
 
 
 def summarize(invs, wall):
     files = [f for inv in invs for f in inv["files"]]
-    failed_inv = [inv for inv in invs if inv["rc"] != 0]
+    failed_inv = [inv for inv in invs if inv["rc"] != 0 and not inv.get("retries") and not any(
+        r.get("retries") and r["rc"] == 0 and r["batch"] == inv["batch"] for r in invs)]
     med = lambda xs: (sorted(xs)[len(xs) // 2] if xs else None)
     return {
-        "invocations": len(invs), "compiled": len(files),
+        "invocations": len(invs), "compiled": len({f["file"] for f in files}),
         "compile_seconds": round(sum(f["seconds"] for f in files), 1),
         "failed_invocations": len(failed_inv),
-        "error_codes": sorted({e["code"] for inv in invs for e in inv["errors"]}),
-        "memory_errors": [e for inv in invs for e in inv["errors"] if e["code"] in MEMORY_ERRORS][:20],
+        "retried": sum(1 for inv in invs if inv.get("retries")),
+        "error_codes": sorted({e["code"] for inv in failed_inv for e in inv["errors"]}),
+        "memory_errors": [e for inv in invs if not inv.get("retries") for e in inv["errors"] if e["code"] in MEMORY_ERRORS][:20],
         "failed": bool(failed_inv),
         "invocation_tail_median": med([inv["tail_after_last_file"] for inv in invs if inv["tail_after_last_file"] is not None]),
         "startup_median": med([inv["first_file_after"] for inv in invs if inv["first_file_after"] is not None]),
-        "per_invocation": [{k: v for k, v in inv.items() if k != "files"} for inv in invs],
+        "per_invocation": [{k: v for k, v in inv.items() if k not in ("files", "batch")} for inv in invs],
         "per_file": files,
     }
 
@@ -452,12 +515,46 @@ def sln_targets(build_dir: Path):
     return names
 
 
-def patch_mp(project_path: Path):
+def patch_mp(project_path: Path, cfg: str = "Release", plat: str = "x64"):
+    """One cl.exe child per MSBuild instance (/MP1) and /FS (compilers from several
+    MSBuild instances share the program database; /MP with several processes implies
+    /FS, /MP1 does not).
+    CMake maps a bare /MP from the compile options to
+    <MultiProcessorCompilation>true</MultiProcessorCompilation>, and MSBuild then
+    passes /MP = one child per logical CPU; a numbered /MPn stays in AdditionalOptions.
+    Both forms are handled. Returns a dict for the report."""
     text = project_path.read_text(encoding="utf-8")
-    patched, n = re.subn(r"(?<![\w/])/MP(?=\s)", "/MP1 ", text)
-    if n:
-        project_path.write_text(patched, encoding="utf-8")
-    return n
+    res = {"multi_processor_compilation": 0, "mp_text": 0, "additional_options_inserted": False}
+    text, res["multi_processor_compilation"] = re.subn(
+        r"(<MultiProcessorCompilation>)true(</MultiProcessorCompilation>)", r"\1false\2", text, flags=re.I)
+    text, res["mp_text"] = re.subn(r"(?<![\w/])/MP(?![\w/])", "/MP1 /FS ", text)
+    if not res["mp_text"]:
+        # no /MP text to rewrite: add the numbered form to the ClCompile definition of
+        # this configuration (harmless where nothing else sets /MP)
+        cond = re.escape("'$(Configuration)|$(Platform)'=='%s|%s'" % (cfg, plat))
+        m = re.search(r'(<ItemDefinitionGroup[^>]*Condition="' + cond + r'"[^>]*>)(\s*)(<ClCompile[^>]*>)', text)
+        if m:
+            if m.group(3).endswith("/>"):
+                tag = "<ClCompile><AdditionalOptions>/MP1 /FS %(AdditionalOptions)</AdditionalOptions></ClCompile>"
+                text = text[:m.start(3)] + tag + text[m.end(3):]
+            else:
+                end = text.find("</ClCompile>", m.end(3))
+                block = text[m.end(3):end if end > 0 else m.end(3)]
+                if "<AdditionalOptions>" in block:
+                    block2 = block.replace("<AdditionalOptions>", "<AdditionalOptions>/MP1 /FS ", 1)
+                else:
+                    block2 = "<AdditionalOptions>/MP1 /FS %(AdditionalOptions)</AdditionalOptions>" + block
+                text = text[:m.start(3)] + m.group(3) + block2 + (text[end:] if end > 0 else "")
+            res["additional_options_inserted"] = True
+    res["fs_present"] = "/FS" in text
+    res["mp_bare_left"] = len(re.findall(r"(?<![\w/])/MP(?![\w])", text))
+    res["mp_true_left"] = len(re.findall(r"<MultiProcessorCompilation>true", text, flags=re.I))
+    if text != project_path.read_text(encoding="utf-8"):
+        project_path.write_text(text, encoding="utf-8")
+    res["additional_options_lines"] = [l[:300] for l in re.findall(r"<AdditionalOptions>.*?</AdditionalOptions>", text, flags=re.S)[:10]]
+    m = re.search(r"<ItemDefinitionGroup[^>]*Condition=\"[^\"]*" + re.escape(cfg) + r"\|" + re.escape(plat) + r"[^>]*>\s*<ClCompile[^>]*>", text)
+    res["cl_block_head"] = text[m.start():m.start() + 700] if m else None
+    return res
 
 
 # --------------------------------------------------------------------------- main
@@ -469,9 +566,9 @@ def main():
     cfg, plat = env("PROBE_CONFIG", "Release"), env("PROBE_PLATFORM", "x64")
     out_dir = Path(env("PROBE_OUT", str(t_build / "probe")))
     out_dir.mkdir(parents=True, exist_ok=True)
-    phases = [p for p in env("PROBE_PHASES", "deps,pch,single,batch,body4,body2,body1,stress4,tail1,noop").split(",") if p]
+    phases = [p for p in env("PROBE_PHASES", "deps,pch,single,batch,body4,body2,body1,stress4,tail1,state,final").split(",") if p]
     workers, batch = env_int("PROBE_WORKERS", 4), env_int("PROBE_BATCH", 12)
-    budget = env_float("PROBE_BUDGET_MIN", 18.0)  # wall minutes for body4 + body2 + body1
+    budget = env_float("PROBE_BUDGET_MIN", 15.0)  # wall minutes for body4 + body2 + body1
     dry = env_int("PROBE_DRY_RUN", 0) == 1
     table = load_table(Path(env("PROBE_TIMES", str(HERE / "per_file_compile_times.csv"))))
     msbuild = find_msbuild(env("PROBE_MSBUILD", None))
@@ -505,15 +602,34 @@ def main():
     report["table_matched_rows"] = len(matched_rows)
     report["list_extra_items"] = [list_names[k] for k in range(len(list_names)) if k not in set(pos.values())][:30]
     report["table_unmatched_rows"] = [r["file"] for r in table if r["pos"] is None][:30]
-    # Tail boundary: last file named section_widget.cpp.
+    # Tail boundary: last file named section_widget.cpp, in compile (log) order.
     hits = [r["pos"] for r in table if r["file"] == TAIL_ANCHOR and r["pos"] is not None]
     if not hits:
         hits = [i for i, n in enumerate(list_names) if n == TAIL_ANCHOR]
     cut = hits[-1] if hits else int(len(compile_list) * 0.94)
     report["cut_source"] = "table anchor" if hits else "fallback 94%"
-    body_rows = [r for r in matched_rows if r["pos"] < cut]
-    tail_rows = [r for r in matched_rows if r["pos"] >= cut]
-    body_list, tail_list = compile_list[:cut], compile_list[cut:]
+    # The compile order of the log is not the item order of the vcxproj (at the end of
+    # the project seven files sit in a different relative order). Rows the alignment
+    # could not place are assigned by name to the list items not used yet, so every
+    # file lands on the side of the boundary its log position says.
+    used_pos = set(pos.values())
+    unmatched = [r for r in table if r["pos"] is None]
+    by_name = {}
+    for k, n in enumerate(list_names):
+        if k not in used_pos:
+            by_name.setdefault(n, []).append(k)
+    for r in unmatched:
+        cands = by_name.get(r["file"])
+        if cands:
+            r["pos"] = cands.pop(0)
+    report["order_differs_from_vcxproj"] = [r["file"] for r in unmatched][:30]
+    report["table_unplaced_rows"] = [r["file"] for r in table if r["pos"] is None][:30]
+    anchor_row = next((i for i, r in enumerate(table) if r["file"] == TAIL_ANCHOR), len(table))
+    body_rows = [r for r in table[:anchor_row] if r["pos"] is not None]
+    tail_rows = [r for r in table[anchor_row:] if r["pos"] is not None]
+    tail_list = [compile_list[r["pos"]] for r in tail_rows]
+    tail_set = set(tail_list)
+    body_list = [c for c in compile_list if c not in tail_set]
     report.update({"cut_index": cut, "body_files": len(body_list), "tail_files": len(tail_list),
                    "tail_start_file": list_names[cut] if cut < len(list_names) else None,
                    "body_serial_min": round(sum(r["seconds"] for r in body_rows) / 60, 1),
@@ -540,8 +656,10 @@ def main():
         k4, k2, k1 = max(4, len(body_list) // 8), max(2, len(body_list) // 16), max(1, len(body_list) // 32)
         files4, files2, files1 = body_list[:k4], body_list[k4:k4 + k2], body_list[k4 + k2:k4 + k2 + k1]
         files_heavy, heavy = body_list[-workers:], []
-    # Tail: all of it, or only the N heaviest (PROBE_TAIL=N) to shorten the probe.
-    tail_mode = env("PROBE_TAIL", "all")
+    # Tail: all of it, or only the N heaviest (PROBE_TAIL=N). The two heaviest are
+    # settings_main.cpp and window_themes_cloud_list.cpp, both from the region where
+    # the 4-way runs died, so they double as the "tail compiles one at a time" check.
+    tail_mode = env("PROBE_TAIL", "2")
     tail_rows_sel = tail_rows
     if tail_mode != "all" and tail_rows:
         n_tail = int(tail_mode)
@@ -612,26 +730,25 @@ def main():
         if rc != 0:
             res["failed"] = True
             return res
-        # The main project's own custom steps (MIDL, update keys, ...) without compiling:
-        # SelectedFiles must name the CustomBuild/Midl items or SelectCustomBuild drops
-        # them; the compile list is then just the PCH, which MSBuild adds by itself.
-        steps = project.source_steps()
-        res["source_steps"] = steps
-        args = ["/nologo", "/v:m", "/nr:false", "/m:1", "/t:Build",
+        # The main project's own custom steps (qrc_*.cpp rules, CMakeLists.txt) without
+        # compiling or linking: invoking the CustomBuild target by name runs just those
+        # items and their prerequisites (Microsoft.CppCommon.targets 193). /t:Build with
+        # SelectedFiles would drag in the manifest and post-build steps without an exe.
+        res["source_steps"] = project.source_steps()
+        args = ["/nologo", "/v:m", "/nr:false", "/m:1", "/t:CustomBuild",
                 f"/p:Configuration={cfg}", f"/p:Platform={plat}",
-                "/p:BuildProjectReferences=false",
-                '/p:SelectedFiles="%s"' % ";".join(steps + [NONE_FILE]),
-                "/p:CustomBuildToolBeforeTargets=Midl", "/p:CustomBuildToolAfterTargets=PreBuildEvent",
-                "/p:LinkSkippedExecution=true"]
+                "/p:BuildProjectReferences=false"]
         rc, wall, lines = runner.run(args, project.dir, "custom-steps")
         errs = [l for _, l in lines if ERR_RE.search(l)]
+        ran = sum(1 for _, l in lines if "Performing Custom Build Tools" in l)
         res.update({"custom_rc": rc, "custom_wall": round(wall, 1), "custom_errors": [e[:160] for e in errs[:10]],
-                   "custom_build_steps_run": sum(1 for _, l in lines if "Performing Custom Build Tools" in l or "custom build" in l.lower())})
+                    "custom_build_steps_run": ran})
         missing = [i for i in compile_list if not project.abspath(i).exists()]
         res["missing_sources"] = missing[:20]
-        res["mp_patched"] = patch_mp(project_path)
-        log(f"  custom steps rc={rc} in {wall:.0f}s, missing sources {len(missing)}, /MP patched x{res['mp_patched']}")
-        if missing:
+        res["mp_patch"] = patch_mp(project_path, cfg, plat)
+        mp = res["mp_patch"]
+        log(f"  custom steps rc={rc} in {wall:.0f}s ({ran} ran), missing sources {len(missing)}; /MP patch: {json.dumps({k: v for k, v in mp.items() if k not in ('cl_block_head', 'additional_options_lines')})}")
+        if missing or rc != 0 or mp["mp_bare_left"] or mp["mp_true_left"]:
             res["failed"] = True
         return res
 
@@ -647,18 +764,21 @@ def main():
             pchf.unlink()
         if objf and objf.exists():
             objf.unlink()
-        inv = runner.compile([compile_list[0]], "pch", 0)
-        rebuilt = bool(pchf and pchf.exists())
+        inv = runner.compile([compile_list[0]], "pch", 0, worker=False)
+        rebuilt = bool(inv["pch_compiled"] or (pchf and pchf.exists()))
         res["first_invocation"] = {k: v for k, v in inv.items() if k != "files"}
         res["first_file"] = inv["files"]
         res["pch_rebuilt"] = rebuilt
         if rebuilt:
             m1 = pchf.stat().st_mtime
+            # a worker instance (PCH excluded) must be able to use the PCH just built
             inv2 = runner.compile([compile_list[1]], "pch2", 0)
             res["second_invocation"] = {k: v for k, v in inv2.items() if k != "files"}
             res["second_file"] = inv2["files"]
             res["pch_rebuilt_again"] = pchf.stat().st_mtime > m1 + 0.5
             res["pch_size_mb"] = round(pchf.stat().st_size / 2 ** 20, 1)
+            if inv2["rc"] != 0 or inv2["seen"] == 0:
+                res["failed"] = True
         if inv["rc"] != 0 or not rebuilt:
             res["failed"] = True
         return res
@@ -689,7 +809,7 @@ def main():
             invs, wall = run_pool(runner, files, nworkers, batch, name)
             res = summarize(invs, wall)
             res.update({"workers": nworkers, "serial_min": serial_min})
-            if serial_min:
+            if serial_min and res["compiled"] and not res["failed"]:
                 res["speedup_vs_serial_table"] = round(serial_min / (wall / 60), 2)
             res["files"] = [basename(f) for f in files]
             return res
@@ -699,26 +819,69 @@ def main():
         invs, wall = run_pool(runner, tail_list, 1, 6, "tail1")
         res = summarize(invs, wall)
         res.update({"workers": 1, "serial_min": plan["tail1"]["serial_min"]})
-        res["speedup_vs_serial_table"] = round(plan["tail1"]["serial_min"] / (wall / 60), 2) if plan["tail1"]["serial_min"] else None
+        if plan["tail1"]["serial_min"] and res["compiled"] and not res["failed"]:
+            res["speedup_vs_serial_table"] = round(plan["tail1"]["serial_min"] / (wall / 60), 2)
         return res
 
-    def phase_noop():
-        inv = runner.compile(batch_files, "noop", 0)
-        res = {k: v for k, v in inv.items() if k != "files"}
-        res["up_to_date"] = inv["seen"] == 0 and inv["rc"] == 0
-        tlog_dir = project.int_dir() / f"{project.props.get('TargetName', 'Telegram')}.tlog"
-        res["tlog_dir"], res["tlog_dir_exists"] = str(tlog_dir), tlog_dir.exists()
-        cmd = tlog_dir / "CL.command.1.tlog"
-        if cmd.exists():
-            text = cmd.read_text(encoding="utf-8", errors="replace")
-            names = [basename(f) for f in batch_files]
-            res["tlog_entries_found"] = sum(1 for n in names if n in text)
-            res["tlog_expected"] = len(names)
-            res["tlog_command_lines"] = text.count("^")
-        if not res["up_to_date"]:
+    def obj_path(identity):
+        it = items_by_id[identity]
+        meta = it["meta"].get("ObjectFileName", "")
+        p = project.abspath(meta) if meta else project.int_dir() / (Path(identity).stem + ".obj")
+        return Path(p)
+
+    def compiled_identities():
+        return {f for inv in runner.invocations if inv["rc"] == 0 and inv["seen"]
+                for f in inv["batch"] if not project.is_pch(items_by_id.get(f, {"meta": {}}))}
+
+    def phase_state():
+        # The lasting state of the parallel compile is the object files plus the
+        # tracker records; the final Build relies on the records to skip the files.
+        done = sorted(compiled_identities())
+        res = {"compiled_files": len(done), "tracking": TRACKING}
+        missing, total, unrecorded = [], 0, []
+        cmd = project.int_dir() / f"{project.props.get('TargetName', 'Telegram')}.tlog" / "CL.command.1.tlog"
+        raw = cmd.read_bytes() if cmd.exists() else b""  # tlogs are UTF-16
+        text = (raw.decode("utf-16", errors="replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+                else raw.decode("utf-8", errors="replace")).upper()
+        for f in done:
+            o = obj_path(f)
+            if o.exists():
+                total += o.stat().st_size
+            else:
+                missing.append(basename(f))
+            if TRACKING and text and basename(f).upper() not in text:
+                unrecorded.append(basename(f))
+        res.update({"objs_found": len(done) - len(missing), "objs_missing": len(missing), "missing": missing[:20],
+                    "obj_mb_total": round(total / 2 ** 20, 1), "tlog_file": str(cmd),
+                    "tlog_unrecorded": len(unrecorded), "unrecorded": unrecorded[:20]})
+        if missing:
             res["failed"] = True
         return res
 
+    def phase_final():
+        # The production build ends with the ordinary Build target, no SelectedFiles:
+        # every file is already recorded in the tracker logs, so ClCompile skips all of
+        # them and the build goes on to link and the post-build step. Only meaningful
+        # once every file was compiled. (SelectedFiles cannot be used here: the link
+        # takes its objects from the ClCompile items of the same build, so a build that
+        # selected one file would link that object alone -- measured on the toy.)
+        done = compiled_identities()
+        pending = [f for f in compile_list if f not in done]
+        if pending:
+            return {"skipped_reason": f"{len(pending)} of {len(compile_list)} files not compiled in this probe"}
+        args = ["/nologo", "/v:m", "/nr:false", "/m:1", "/t:Build",
+                f"/p:Configuration={cfg}", f"/p:Platform={plat}", "/p:BuildProjectReferences=false"]
+        rc, wall, lines = runner.run(args, project.dir, "final-build")
+        errs = [l for _, l in lines if ERR_RE.search(l)]
+        compiled = [m.group(1) for _, l in lines for m in [FILE_RE.match(l)] if m]
+        outputs = [l.strip() for _, l in lines if " -> " in l and (".exe" in l or ".lib" in l or ".dll" in l)]
+        res = {"rc": rc, "recompiled": compiled[:30], "recompiled_count": len(compiled), "outputs": outputs[-3:],
+               "errors": [e[:160] for e in errs[:10]], "args": args}
+        if rc != 0 or compiled or not outputs:
+            res["failed"] = True
+        return res
+
+    items_by_id = {it["identity"]: it for it in project.items}
     timed("deps", phase_deps)
     if not report["phases"].get("deps", {}).get("failed"):
         timed("pch", phase_pch)
@@ -729,7 +892,8 @@ def main():
         timed("body1", make_body_phase("body1", files1, 1, plan["body1"]["serial_min"]))
         timed("stress4", make_body_phase("stress4", files_heavy, workers, plan["stress4"]["serial_min"]))
         timed("tail1", phase_tail)
-        timed("noop", phase_noop)
+        timed("state", phase_state)
+        timed("final", phase_final)
     else:
         log("deps phase failed; compile phases skipped")
 
@@ -766,6 +930,7 @@ def main():
     md = render_markdown(report)
     (out_dir / "report.md").write_text(md, encoding="utf-8")
     print("\n" + md)
+    sys.exit(2 if state["failed"] else 0)
 
 
 def render_markdown(r):
@@ -783,11 +948,16 @@ def render_markdown(r):
         m = p.get("memory", {})
         notes = []
         if p.get("deps_wall"):
-            notes.append(f"deps {p['deps_wall'] / 60:.1f} min ({p.get('projects_done')} projects), custom steps {p.get('custom_wall', 0)}s, /MP patched x{p.get('mp_patched')}, missing {len(p.get('missing_sources', []))}")
+            mp = p.get("mp_patch", {})
+            notes.append(f"deps {p['deps_wall'] / 60:.1f} min ({p.get('projects_done')} projects), custom steps {p.get('custom_wall', 0)}s, /MP patch {json.dumps({k: v for k, v in mp.items() if k != 'cl_block_head'})}, missing {len(p.get('missing_sources', []))}")
         if name == "pch":
             notes.append(f"PCH rebuilt={p.get('pch_rebuilt')} rebuilt_again={p.get('pch_rebuilt_again')} size={p.get('pch_size_mb')} MB")
-        if name == "noop":
-            notes.append(f"up-to-date={p.get('up_to_date')} tlog {p.get('tlog_entries_found')}/{p.get('tlog_expected')} entries")
+        if name == "state":
+            notes.append(f"objs {p.get('objs_found')}/{p.get('compiled_files')} present, {p.get('obj_mb_total')} MB; unrecorded in CL.command tlog: {p.get('tlog_unrecorded')}")
+        if name == "final":
+            notes.append(p.get("skipped_reason") or f"ordinary Build, no SelectedFiles: rc={p.get('rc')} recompiled={p.get('recompiled_count')} outputs={p.get('outputs')}")
+        if p.get("invocations"):
+            notes.append(f"{p['invocations']} invocations, startup {p.get('startup_median')}s, tail {p.get('invocation_tail_median')}s, retried {p.get('retried')}")
         if p.get("error_codes"):
             notes.append("errors " + ",".join(p["error_codes"]))
         lines.append(f"| {name} | {p['wall'] / 60:.1f} | {p.get('compiled', '')} | {p.get('speedup_vs_serial_table', '')} | {m.get('max_cl_processes', '')} | {m.get('max_cl_commit_gb', '')} | {m.get('min_commit_free_gb', '')} | {'; '.join(notes)} |")
