@@ -6,8 +6,9 @@
 
 > **Personal fork — not an official build.**
 > This is my own working copy of [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop), kept to build a
-> Windows client for myself. It is not affiliated with, endorsed by, or supported by the AyuGram team, and no
-> binaries are published here — get releases from upstream. Details in [Fork notes](#fork-notes).
+> Windows client for myself. It is not affiliated with, endorsed by, or supported by the AyuGram team.
+> I completed the first build of a Windows `exe` on a free public GitHub runner (4 vCPU / 16 GB) — details in
+> [Fork notes](#fork-notes).
 
 ## Features
 
@@ -137,6 +138,11 @@ are experiments that may be dropped without notice.
 
 What differs from upstream:
 
+- **First Windows exe built on a free public runner** — completed a full Release build on GitHub-hosted
+  `windows-2025` (4 vCPU / 16 GB). The parallel build (`ci/build/parallel_build.py`) cuts the build step from
+  ~186 min to ~106 min; the resulting `AyuGram.exe` is published under
+  [Releases](https://github.com/Yuanixx/AyuGramDesktop-Yuanixx/releases). See
+  [`docs/ci-parallel-build.md`](docs/ci-parallel-build.md) for the full record.
 - **Windows x64 is built on GitHub Actions** — `.github/workflows/build-windows.yml`, manual trigger only, no
   push or pull request runs. The build uses my own Telegram API credentials, injected as repository secrets and
   never committed or logged.
@@ -145,7 +151,7 @@ What differs from upstream:
 - `Telegram/build/prepare/prepare.py` installs the msys64 toolchain from the `msys` repository, because the
   `mingw64` mirror reachable from the runner no longer carries `mingw-w64-x86_64-diffutils`.
 
-Nothing built here is redistributed: if you want AyuGram, use the
+Builds here are my own, not official AyuGram binaries: for the official client use the
 [official releases](https://github.com/AyuGram/AyuGramDesktop/releases). Upstream credits and the license
 (GPL-3.0 with the OpenSSL exception) are kept unchanged.
 
