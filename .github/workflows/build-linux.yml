@@ -1,0 +1,123 @@
+name: Build Linux x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: CMake build configuration
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/telegramdesktop/tdesktop/centos_env:latest
+
+jobs:
+  build:
+    name: Linux x64 ${{ inputs.configuration }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          echo "Before:"; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/share/swift /usr/local/.ghcup /opt/az /usr/share/miniconda \
+            /usr/local/lib/node_modules /usr/share/az_* /opt/pipx /usr/local/share/chromium \
+            /usr/local/lib/heroku /usr/share/kotlinc /usr/local/share/powershell 2>/dev/null || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          echo "After:"; df -h /
+
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare API credentials
+        shell: bash
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
+            echo "::error::Set TDESKTOP_API_ID and TDESKTOP_API_HASH repository secrets."
+            exit 1
+          fi
+          printf '%s\n' "$API_ID" > Telegram/build/api_id
+          printf '%s\n' "$API_HASH" > Telegram/build/api_hash
+
+      - name: Pull prebuilt centos_env image
+        shell: bash
+        run: |
+          docker pull "$IMAGE"
+          docker images
+          df -h /
+
+      - name: Configure and build inside centos_env
+        shell: bash
+        run: |
+          set -o pipefail
+          API_ID=$(cat Telegram/build/api_id)
+          API_HASH=$(cat Telegram/build/api_hash)
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CONFIG=${{ inputs.configuration }} \
+            -v "$PWD:/usr/src/tdesktop" \
+            "$IMAGE" \
+            bash -c "Telegram/build/docker/centos_env/build.sh \
+              -D TDESKTOP_API_ID=$API_ID \
+              -D TDESKTOP_API_HASH=$API_HASH \
+              -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON \
+              -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON" 2>&1 | tee build-linux.log
+          df -h /
+
+      - name: Locate and stage binary
+        shell: bash
+        run: |
+          mkdir -p artifact
+          echo "=== out tree (executables) ==="
+          find out -maxdepth 3 -type f -executable -size +1M 2>/dev/null | head -40 || true
+          BIN=$(find out -maxdepth 3 -type f \( -name AyuGram -o -name Telegram \) 2>/dev/null | head -1)
+          if [ -z "$BIN" ]; then
+            echo "::error::No Linux binary found under out/"
+            find out -maxdepth 3 -type f 2>/dev/null | head -60 || true
+            exit 1
+          fi
+          echo "binary=$BIN"
+          cp "$BIN" artifact/AyuGram-linux-x64
+          strip artifact/AyuGram-linux-x64 2>/dev/null || true
+          ls -la artifact
+          file artifact/AyuGram-linux-x64 || true
+
+      - name: Upload binary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGram-linux-x64-${{ inputs.configuration }}
+          path: artifact/AyuGram-linux-x64
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-linux-log
+          path: build-linux.log
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 9

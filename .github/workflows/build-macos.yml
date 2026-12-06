@@ -1,0 +1,139 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: CMake build configuration
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+      runner:
+        description: macOS runner label
+        required: false
+        default: macos-15-intel
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
+
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: macOS ${{ inputs.runner }} ${{ inputs.configuration }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+
+    steps:
+      - name: Probe runner resources
+        shell: bash
+        run: |
+          echo "=== CPU / memory ==="
+          sysctl -n machdep.cpu.brand_string 2>/dev/null || true
+          sysctl -n hw.ncpu hw.memsize 2>/dev/null || true
+          echo "=== Disk ==="
+          df -h /
+          echo "=== Xcode ==="
+          xcodebuild -version 2>/dev/null || true
+          xcrun --show-sdk-version 2>/dev/null || true
+          FREE_GB=$(df -g / | awk 'NR==2 {print $4}')
+          echo "free_gb=$FREE_GB"
+          # A faithful macOS build prepares both x86_64 and arm64 libraries
+          # (docs/building-mac.md: ~55 GB) plus a ~20 GB out/ tree. The free
+          # hosted macOS runner ships a 14 GB SSD, which cannot hold that.
+          # Fail fast with a concrete number instead of burning hours.
+          if [ "$FREE_GB" -lt 40 ]; then
+            echo "::error::Only ${FREE_GB} GB free on this runner; a macOS tdesktop build needs ~40-55 GB (libraries both arches + out). Free hosted macOS runners have a 14 GB SSD, so a full build does not fit. Use a larger/self-hosted runner with >=60 GB."
+            exit 1
+          fi
+
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare API credentials
+        shell: bash
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
+            echo "::error::Set TDESKTOP_API_ID and TDESKTOP_API_HASH repository secrets."
+            exit 1
+          fi
+          printf '%s\n' "$API_ID" > Telegram/build/api_id
+          printf '%s\n' "$API_HASH" > Telegram/build/api_hash
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          brew install meson ninja yasm pkg-config autoconf automake libtool cmake python@3.12 || true
+
+      - name: Prepare libraries (both arches)
+        shell: bash
+        run: |
+          set -o pipefail
+          ./Telegram/build/prepare/mac.sh 2>&1 | tee prepare-mac.log
+          df -h /
+
+      - name: Configure and build
+        shell: bash
+        run: |
+          set -o pipefail
+          API_ID=$(cat Telegram/build/api_id)
+          API_HASH=$(cat Telegram/build/api_hash)
+          ./Telegram/configure.sh \
+            -D TDESKTOP_API_ID="$API_ID" \
+            -D TDESKTOP_API_HASH="$API_HASH" \
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON 2>&1 | tee configure-mac.log
+          cmake --build out --config ${{ inputs.configuration }} --parallel 2>&1 | tee build-mac.log
+          df -h /
+
+      - name: Locate and stage app
+        shell: bash
+        run: |
+          mkdir -p artifact
+          APP=$(find out -maxdepth 4 -name "*.app" -type d 2>/dev/null | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::No .app bundle found under out/"
+            find out -maxdepth 4 -type d 2>/dev/null | head -60 || true
+            exit 1
+          fi
+          echo "app=$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" artifact/AyuGram-macos.zip
+          ls -la artifact
+
+      - name: Upload app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGram-macos-${{ inputs.configuration }}
+          path: artifact/AyuGram-macos.zip
+          if-no-files-found: warn
+          retention-days: 30
+          compression-level: 6
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-macos-log
+          path: |
+            prepare-mac.log
+            configure-mac.log
+            build-mac.log
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 9
