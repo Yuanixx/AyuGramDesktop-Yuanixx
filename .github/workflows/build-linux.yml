@@ -72,16 +72,16 @@ jobs:
           API_ID=$(cat Telegram/build/api_id)
           API_HASH=$(cat Telegram/build/api_hash)
           docker run --rm \
-            -u "$(id -u):$(id -g)" \
+            -u 0 \
             -e HOME=/tmp \
             -e CONFIG=${{ inputs.configuration }} \
             -v "$PWD:/usr/src/tdesktop" \
             "$IMAGE" \
-            bash -c "Telegram/build/docker/centos_env/build.sh \
-              -D TDESKTOP_API_ID=$API_ID \
-              -D TDESKTOP_API_HASH=$API_HASH \
+            bash /usr/src/tdesktop/ci/build/linux_build.sh \
+              -D TDESKTOP_API_ID="$API_ID" \
+              -D TDESKTOP_API_HASH="$API_HASH" \
               -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON \
-              -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON" 2>&1 | tee build-linux.log
+              -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON 2>&1 | tee build-linux.log
           df -h /
 
       - name: Locate and stage binary
