@@ -99,7 +99,10 @@ jobs:
           set -o pipefail
           # prepare.py accepts stage names as arguments and then runs only
           # those stages, so "stages: libjxl" is a cheap single-library probe.
-          ./Telegram/build/prepare/mac.sh ${{ inputs.stages }} 2>&1 | tee prepare-mac.log
+          # "silent" answers the stale-stage prompt with rebuild; without it
+          # prepare.py calls getch() on a non-tty stdin and dies with
+          # termios.error: (25, 'Inappropriate ioctl for device').
+          ./Telegram/build/prepare/mac.sh ${{ inputs.stages }} silent 2>&1 | tee prepare-mac.log
           df -h /
 
       - name: Configure and build
