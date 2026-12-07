@@ -31,6 +31,14 @@ on:
         required: false
         default: ""
         type: string
+      arch:
+        description: App architecture (universal needs roughly twice the disk and time)
+        required: false
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - universal
       skip_build:
         description: Stop after preparing libraries (probe mode)
         required: false
@@ -105,6 +113,22 @@ jobs:
           ./Telegram/build/prepare/mac.sh ${{ inputs.stages }} silent 2>&1 | tee prepare-mac.log
           df -h /
 
+      - name: Prune libraries
+        if: ${{ !inputs.skip_build }}
+        shell: bash
+        run: |
+          # Measured after prepare: 87% of the 320 GiB volume is gone and only
+          # 1.7 GiB stays free, so the build dies on ENOSPC before it ends.
+          # Upstream drops every intermediate artifact here and keeps only the
+          # installed local/ tree; that frees well over 100 GiB.
+          bash Telegram/build/prune_libraries.sh Libraries local \
+            -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' \
+            -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' \
+            -o -path '*/objects-*' -o -path '*/cache_keys/*' \
+            -o -path '*/patches/*' -o -perm +111
+          echo "=== after prune ==="
+          df -h /
+
       - name: Configure and build
         if: ${{ !inputs.skip_build }}
         shell: bash
@@ -112,9 +136,23 @@ jobs:
           set -o pipefail
           API_ID=$(cat Telegram/build/api_id)
           API_HASH=$(cat Telegram/build/api_hash)
+          # cmake/validate_special_target.cmake hardcodes "x86_64;arm64" for
+          # every Apple build, which compiles every translation unit twice and
+          # doubles the object tree. An explicit -D wins over that cache value.
+          if [ "${{ inputs.arch }}" = "universal" ]; then
+            ARCHS="x86_64;arm64"
+          else
+            ARCHS="arm64"
+          fi
+          echo "archs=$ARCHS"
+          # CODE_SIGNING_ALLOWED=NO: the hosted runner cannot reach its
+          # keychain, so the first target that gets signed dies with
+          # "internal error in Code Signing subsystem" (exit code 65).
           ./Telegram/configure.sh \
             -D TDESKTOP_API_ID="$API_ID" \
             -D TDESKTOP_API_HASH="$API_HASH" \
+            -D CMAKE_OSX_ARCHITECTURES="$ARCHS" \
+            -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON \
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON 2>&1 | tee configure-mac.log
           cmake --build out --config ${{ inputs.configuration }} --parallel 2>&1 | tee build-mac.log
