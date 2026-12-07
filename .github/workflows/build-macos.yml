@@ -14,13 +14,28 @@ on:
       runner:
         description: macOS runner label
         required: false
-        default: macos-15-intel
+        # arm64 by default. On an x86_64 host the universal libjxl build
+        # passes -march=x86-64 to the arm64 slice and clang rejects it
+        # ("unsupported argument 'x86-64' to option '-march='"), which kills
+        # prepare at [16/28]. On an arm64 host the probe flags only apply to
+        # the x86_64 slice, so the same stage goes through.
+        default: macos-15
         type: choice
         options:
-          - macos-15-intel
-          - macos-26-intel
           - macos-15
           - macos-26
+          - macos-15-intel
+          - macos-26-intel
+      stages:
+        description: Space separated prepare stages to run (empty = all)
+        required: false
+        default: ""
+        type: string
+      skip_build:
+        description: Stop after preparing libraries (probe mode)
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: build-macos-${{ github.ref }}
@@ -46,12 +61,10 @@ jobs:
           xcrun --show-sdk-version 2>/dev/null || true
           FREE_GB=$(df -g / | awk 'NR==2 {print $4}')
           echo "free_gb=$FREE_GB"
-          # A faithful macOS build prepares both x86_64 and arm64 libraries
-          # (docs/building-mac.md: ~55 GB) plus a ~20 GB out/ tree. The free
-          # hosted macOS runner ships a 14 GB SSD, which cannot hold that.
-          # Fail fast with a concrete number instead of burning hours.
+          # Measured on macos-15-intel: 325 GiB volume with ~108 GiB free, so
+          # the disk is not the limit. Keep the guard for other images only.
           if [ "$FREE_GB" -lt 40 ]; then
-            echo "::error::Only ${FREE_GB} GB free on this runner; a macOS tdesktop build needs ~40-55 GB (libraries both arches + out). Free hosted macOS runners have a 14 GB SSD, so a full build does not fit. Use a larger/self-hosted runner with >=60 GB."
+            echo "::error::Only ${FREE_GB} GB free on this runner; a macOS tdesktop build needs ~40-55 GB (libraries both arches + out). Use a runner with >=60 GB."
             exit 1
           fi
 
@@ -84,10 +97,13 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./Telegram/build/prepare/mac.sh 2>&1 | tee prepare-mac.log
+          # prepare.py accepts stage names as arguments and then runs only
+          # those stages, so "stages: libjxl" is a cheap single-library probe.
+          ./Telegram/build/prepare/mac.sh ${{ inputs.stages }} 2>&1 | tee prepare-mac.log
           df -h /
 
       - name: Configure and build
+        if: ${{ !inputs.skip_build }}
         shell: bash
         run: |
           set -o pipefail
@@ -102,6 +118,7 @@ jobs:
           df -h /
 
       - name: Locate and stage app
+        if: ${{ !inputs.skip_build }}
         shell: bash
         run: |
           mkdir -p artifact
